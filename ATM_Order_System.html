@@ -2342,6 +2342,7 @@ function updateNav() {
         : `<button class="tab" data-route="#admin" title="🔒 어드민 비밀번호 필요" style="opacity:0.65;">🔒 Admin</button>`}
       <span class="spacer"></span>
       ${_appVerBadge()}
+      <span onclick="atmSetDeviceName()" title="이 기기 이름 (누르면 바꾸기) · ${_deviceTag()}" style="font-size:12px; color:#fff; margin-right:8px; white-space:nowrap; cursor:pointer; border:1px dashed rgba(255,255,255,0.5); border-radius:10px; padding:1px 7px;">🖥 ${_deviceName() || '기기 이름 정하기'}</span>
       <span style="font-size:12px; color:rgba(255,255,255,0.85); margin-right:8px; white-space:nowrap;">${roleLbl}</span>
       ${lockBtn}
       <button class="util" onclick="staffLogout()" style="background:#fff; color:var(--brand-dark);">🔒 Logout</button>
@@ -2360,8 +2361,8 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 408;
-const APP_VERSION_DATE = '28/11';
+const APP_VERSION = 409;
+const APP_VERSION_DATE = '30/11';
 function _appVerBadge() {
   let latest = 0;
   try { latest = +((DB && DB.settings && DB.settings.appLatestVersion) || 0); } catch(_){}
@@ -2459,6 +2460,7 @@ function route() {
   }
   view(params);
   try { if (typeof renderUnsentBadge === 'function') renderUnsentBadge(); } catch(_){}   // (#402)
+  setTimeout(function() { try { _atmMaybeAskDeviceName(); } catch(_){} }, 1500);   // (#409) 기기 이름 없으면 한 번 묻기
   // ⭐ (2026-11-27 밤작업#403) 화면 아래 [확인]·[주문 제출] 바가 있으면 ↻ 버튼을 그 위로 (겹쳐서 잘못 누르는 것 방지)
   try { document.body.classList.toggle('atm-bottombar', !!document.querySelector('#app .summary-bar, #app .order-confirm-bar')); } catch(_){}
   // ⭐ (2026-07-26) B: 원격 업데이트 재렌더 시 스크롤 유지 (플래그 확인)
@@ -3287,8 +3289,9 @@ async function renderAuditAdmin() {
   // ⭐ (2026-09-07 밤작업#336) 감사로그 검색창 · 실시간 필터 · 대소문자 무시 · 부분 문자열
   const _rowsHtml = logs.map(function(e) {
     const ts = e.ts ? new Date(e.ts).toLocaleString('ko-KR', {year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit'}) : '-';
-    const txt = String(e.text || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-    const _hay = ((e.ts || '') + ' ' + (e.text || '')).toLowerCase().replace(/"/g,'&quot;');
+    const _lbl = _atmDevLabelsInText(e.text);   // (#409) DEV 번호 → 이름(DEV 번호)
+    const txt = String(_lbl || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    const _hay = ((e.ts || '') + ' ' + _lbl).toLowerCase().replace(/"/g,'&quot;');
     return '<tr data-audit-hay="' + _hay + '"><td style="white-space:nowrap; color:var(--muted); font-size:12px;">' + ts + '</td>'
       + '<td>' + txt + '</td></tr>';
   }).join('');
@@ -4426,7 +4429,10 @@ window.verifyBossPassword = verifyBossPassword;
 //   조회: 관리자 → [🔒 감사 로그] 탭 (보스 비번 필요)
 async function auditLogAdd(text) {
   if (!DB.auditLog) DB.auditLog = [];
-  const entry = { ts: new Date().toISOString(), text: String(text || '').slice(0, 500) };
+  // ⭐ (#409) 모든 기록 끝에 "· 로그인 · 기기이름(DEV-xxxx)" (이미 DEV- 가 들어 있는 기록은 그대로)
+  let _t = String(text || '');
+  try { if (_t.indexOf('DEV-') < 0) _t += ' · ' + (CUSTOMER_MODE ? '거래처 휴대폰' : _whoTag()) + ' · ' + _deviceLabel(); } catch(_){}
+  const entry = { ts: new Date().toISOString(), text: _t.slice(0, 500) };
   DB.auditLog.push(entry);
   try { saveLocalDB(); } catch(_){}
   // Firebase transaction 으로 안전 append (다른 액션과 동시 발생 방어)
@@ -8047,7 +8053,11 @@ function _atmAgo(ms) {
   if (m < 1) return '방금';
   if (m < 60) return m + '분 전';
   const h = Math.floor(m / 60);
-  return h + '시간 ' + (m % 60) + '분 전';
+  if (h < 24) return h + '시간 ' + (m % 60) + '분 전';
+  // ⭐ (#409) 하루 넘으면 "2일 전 (토 13:56)"
+  const d = new Date(ms);
+  const wd = ['일', '월', '화', '수', '목', '금', '토'][d.getDay()];
+  return Math.floor(h / 24) + '일 전 (' + wd + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ')';
 }
 function renderOfficeCartDrafts() {
   try {
@@ -8060,7 +8070,7 @@ function renderOfficeCartDrafts() {
     Object.keys(all).forEach(function(k) {
       const d = all[k];
       if (!d || !d.updatedAt) return;
-      if (now - d.updatedAt > 36 * 3600000) return;                 // 36시간 지난 건 안 보임
+      // (#409) 36시간 제한 없앰 · 주말 끼어도 월요일 아침에 보이게 · [확인함] 또는 그 거래처 주문이 들어와야 사라짐
       if (d.dismissedAt && d.dismissedAt >= d.updatedAt) return;    // [확인함] 누른 뒤 변경 없음
       const cid = d.custId || k;
       if (d.state === 'sending') {
@@ -9833,6 +9843,99 @@ function _deviceTag() {
     if (!d) { d = 'DEV-' + Math.random().toString(36).slice(2, 7).toUpperCase(); localStorage.setItem('atm_device_tag', d); }
     return d;
   } catch(_) { return 'DEV-?'; }
+}
+// ⭐ (2026-11-30 밤작업#409) 기기 이름 · 작업 기록에 "DEV-xxxx" 대신 "OM PC 1(DEV-xxxx)" 처럼
+//   이름은 서버 settings/deviceNames/<DEV-xxxx> = { name, at } · 모든 기기에서 같은 이름으로 보임
+//   사무실·어드민·직원 로그인 상태에서 이름이 없으면 한 번 물어봄 · 상단 🖥 표시를 누르면 바꾸기
+const ATM_DEVICE_NAME_DEFAULTS = { 'DEV-H201U': '사장님 PC' };   // 11/30 사장님 확인
+const ATM_DEVICE_NAME_CHOICES = ['사장님 PC', 'GM PC', 'OM PC 1', 'OM PC 2', '관리직원 PC', '작업장 태블릿'];
+function _atmDeviceNames() {
+  const m = Object.assign({}, ATM_DEVICE_NAME_DEFAULTS);
+  try {
+    const s = (DB && DB.settings && DB.settings.deviceNames) || {};
+    Object.keys(s).forEach(function(k) { const v = s[k]; const n = v && (typeof v === 'string' ? v : v.name); if (n) m[k] = String(n); });
+  } catch(_){}
+  return m;
+}
+function _deviceName(tag) {
+  const t = tag || _deviceTag();
+  const n = _atmDeviceNames()[t];
+  if (n) return n;
+  if (!tag) { try { return localStorage.getItem('atm_device_name') || ''; } catch(_) { return ''; } }
+  return '';
+}
+function _deviceLabel() {
+  const t = _deviceTag(); const n = _deviceName();
+  return n ? (n + '(' + t + ')') : t;
+}
+// 작업 기록 글에 들어 있는 DEV-xxxx 를 "이름(DEV-xxxx)" 로 (화면 표시용 · 저장된 기록은 안 바꿈)
+function _atmDevLabelsInText(s) {
+  const m = _atmDeviceNames();
+  return String(s || '').replace(/DEV-[A-Z0-9?]{1,8}/g, function(t, i, str) {
+    if (!m[t]) return t;
+    if (i > 0 && str.charAt(i - 1) === '(') return t;   // 이미 이름 붙은 기록 "이름(DEV-…)" · 그 뒤 이름 바뀌어도 기록 당시 이름 그대로
+    return m[t] + '(' + t + ')';
+  });
+}
+window.atmSetDeviceName = function(fromPrompt) {
+  const tag = _deviceTag();
+  const cur = _deviceName();
+  const existing = document.getElementById('atmDevNameBg'); if (existing) existing.remove();
+  const bg = document.createElement('div');
+  bg.id = 'atmDevNameBg';
+  bg.style.cssText = 'position:fixed; inset:0; background:rgba(0,0,0,0.45); z-index:100002; display:flex; align-items:center; justify-content:center; padding:16px;';
+  const btns = ATM_DEVICE_NAME_CHOICES.map(function(n) {
+    return '<button type="button" data-n="' + n + '" style="padding:10px 12px; border-radius:8px; border:2px solid ' + (n === cur ? '#2E7D32' : '#CBD5E0') + '; background:' + (n === cur ? '#E8F5E9' : '#fff') + '; font-size:14px; font-weight:700; cursor:pointer;">' + n + '</button>';
+  }).join('');
+  bg.innerHTML = '<div style="background:#fff; border-radius:12px; padding:20px 22px; max-width:420px; width:100%; box-shadow:0 10px 30px rgba(0,0,0,0.3);">'
+    + '<div style="font-size:17px; font-weight:800; color:#5C0F0F; margin-bottom:4px;">🖥 이 기기 이름</div>'
+    + '<div style="font-size:12.5px; color:#666; margin-bottom:12px;">작업 기록(계근·발행·삭제 등)에 어느 기기에서 했는지 이름으로 남습니다. 기기 번호: <b>' + tag + '</b>' + (cur ? ' · 지금: <b>' + cur + '</b>' : '') + '</div>'
+    + '<div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">' + btns + '</div>'
+    + '<div style="display:flex; gap:6px; margin-top:10px;"><input id="atmDevNameInput" placeholder="직접 입력 (예: 작업장 태블릿 2)" maxlength="20" style="flex:1; padding:8px 10px; border:1px solid #CBD5E0; border-radius:6px; font-size:14px;">'
+    + '<button type="button" id="atmDevNameSave" style="padding:8px 12px; border-radius:6px; border:none; background:#5C0F0F; color:#fff; font-weight:700; cursor:pointer;">저장</button></div>'
+    + '<div style="text-align:right; margin-top:12px;"><button type="button" id="atmDevNameLater" style="background:none; border:none; color:#777; font-size:13px; cursor:pointer; text-decoration:underline;">' + (fromPrompt ? '나중에' : '닫기') + '</button></div>'
+    + '</div>';
+  document.body.appendChild(bg);
+  const done = function(name) {
+    name = String(name || '').trim().slice(0, 20);
+    if (!name) return;
+    try { localStorage.setItem('atm_device_name', name); } catch(_){}
+    try {
+      if (!DB.settings) DB.settings = {};
+      if (!DB.settings.deviceNames) DB.settings.deviceNames = {};
+      DB.settings.deviceNames[tag] = { name: name, at: new Date().toISOString() };
+      if (typeof DB_REF !== 'undefined' && DB_REF) { _lastSaveTime = Date.now(); DB_REF.child('settings/deviceNames/' + tag).set({ name: name, at: new Date().toISOString() }).catch(function(e) { console.warn('[#409] 기기 이름 저장 실패:', e); }); }
+    } catch(_){}
+    bg.remove();
+    try { auditLogAdd('🖥 기기 이름 지정: ' + name + '(' + tag + ')' + (cur && cur !== name ? ' · 전: ' + cur : '')); } catch(_){}
+    try { if (typeof updateNav === 'function') updateNav(); } catch(_){}
+    try { showToast('🖥 이 기기 이름: ' + name, 3000); } catch(_){}
+  };
+  bg.querySelectorAll('button[data-n]').forEach(function(b) { b.onclick = function() { done(b.getAttribute('data-n')); }; });
+  bg.querySelector('#atmDevNameSave').onclick = function() { done(bg.querySelector('#atmDevNameInput').value); };
+  bg.querySelector('#atmDevNameInput').onkeydown = function(e) { if (e.key === 'Enter') done(this.value); };
+  bg.querySelector('#atmDevNameLater').onclick = function() {
+    if (fromPrompt) { try { sessionStorage.setItem('atm_devname_later', '1'); } catch(_){} }
+    bg.remove();
+  };
+};
+// 로그인 상태인데 이름이 없으면 한 번 물어봄 (거래처 휴대폰은 안 물어봄 · 다른 창이 떠 있으면 미룸)
+let _atmDevAskRetry = 0;
+function _atmMaybeAskDeviceName(isRetry) {
+  try {
+    if (!isRetry) _atmDevAskRetry = 0;
+    if (CUSTOMER_MODE) return;
+    if (!(STAFF_UNLOCKED || OFFICE_UNLOCKED || ADMIN_UNLOCKED)) return;
+    if (sessionStorage.getItem('atm_devname_later') === '1') return;
+    if (document.getElementById('atmDevNameBg')) return;
+    // 아직 데이터 불러오는 중 · 다른 창 열림 · 백업 중 → 잠시 뒤 다시 (최대 10번 · 3초 간격)
+    const busy = (typeof DB === 'undefined' || !DB || !Array.isArray(DB.orders)) || document.getElementById('modalBg') || window._backupInProgress || window._atmIssuingInvoice;
+    if (busy) { if (_atmDevAskRetry++ < 10) setTimeout(function() { _atmMaybeAskDeviceName(true); }, 3000); return; }
+    if (_deviceName()) return;
+    const r = (location.hash || '#home').slice(1).split('?')[0];
+    if (['home', 'office', 'warehouse', 'admin', ''].indexOf(r) < 0) return;
+    window.atmSetDeviceName(true);
+  } catch(_){}
 }
 function _whoTag() {
   try {
