@@ -2342,7 +2342,7 @@ function updateNav() {
         : `<button class="tab" data-route="#admin" title="🔒 어드민 비밀번호 필요" style="opacity:0.65;">🔒 Admin</button>`}
       <span class="spacer"></span>
       ${_appVerBadge()}
-      <span onclick="atmSetDeviceName()" title="이 기기 이름 (누르면 바꾸기) · ${_deviceTag()}" style="font-size:12px; color:#fff; margin-right:8px; white-space:nowrap; cursor:pointer; border:1px dashed rgba(255,255,255,0.5); border-radius:10px; padding:1px 7px;">🖥 ${_deviceName() || '기기 이름 정하기'}</span>
+      <span onclick="atmSetDeviceName()" title="이 기기 이름 · ${_deviceTag()} · 정하기/바꾸기는 보스 비밀번호" style="font-size:12px; color:#fff; margin-right:8px; white-space:nowrap; cursor:pointer; border:1px dashed rgba(255,255,255,0.5); border-radius:10px; padding:1px 7px;">🖥 ${_deviceName() || _deviceTag()}</span>
       <span style="font-size:12px; color:rgba(255,255,255,0.85); margin-right:8px; white-space:nowrap;">${roleLbl}</span>
       ${lockBtn}
       <button class="util" onclick="staffLogout()" style="background:#fff; color:var(--brand-dark);">🔒 Logout</button>
@@ -2460,7 +2460,6 @@ function route() {
   }
   view(params);
   try { if (typeof renderUnsentBadge === 'function') renderUnsentBadge(); } catch(_){}   // (#402)
-  setTimeout(function() { try { _atmMaybeAskDeviceName(); } catch(_){} }, 1500);   // (#409) 기기 이름 없으면 한 번 묻기
   // ⭐ (2026-11-27 밤작업#403) 화면 아래 [확인]·[주문 제출] 바가 있으면 ↻ 버튼을 그 위로 (겹쳐서 잘못 누르는 것 방지)
   try { document.body.classList.toggle('atm-bottombar', !!document.querySelector('#app .summary-bar, #app .order-confirm-bar')); } catch(_){}
   // ⭐ (2026-07-26) B: 원격 업데이트 재렌더 시 스크롤 유지 (플래그 확인)
@@ -9840,7 +9839,12 @@ function _weighItemDone(it) { return !!it && (it._status === 'cancelled' || (it.
 function _deviceTag() {
   try {
     let d = localStorage.getItem('atm_device_tag');
+    // (#409) 쿠키에도 보관 · 한쪽이 지워져도 같은 번호 유지 → 기기 이름 그대로
+    let ck = '';
+    try { const mm = document.cookie.match(/(?:^|;\s*)atm_dev=(DEV-[A-Z0-9]{1,8})/); if (mm) ck = mm[1]; } catch(_){}
+    if (!d && ck) { d = ck; try { localStorage.setItem('atm_device_tag', d); } catch(_){} }
     if (!d) { d = 'DEV-' + Math.random().toString(36).slice(2, 7).toUpperCase(); localStorage.setItem('atm_device_tag', d); }
+    if (ck !== d && /^DEV-[A-Z0-9]{1,8}$/.test(d)) { try { document.cookie = 'atm_dev=' + d + '; max-age=315360000; path=/; SameSite=Lax'; } catch(_){} }
     return d;
   } catch(_) { return 'DEV-?'; }
 }
@@ -9877,9 +9881,11 @@ function _atmDevLabelsInText(s) {
     return m[t] + '(' + t + ')';
   });
 }
-window.atmSetDeviceName = function(fromPrompt) {
+window.atmSetDeviceName = async function(fromPrompt) {
   const tag = _deviceTag();
   const cur = _deviceName();
+  // (#409) 사장님만 · 보스 비밀번호 · 한 번 정하면 기기 바뀔 때까지 그대로
+  try { if (!(await verifyBossPassword(cur ? '기기 이름 바꾸기 (지금: ' + cur + ')' : '이 기기 이름 정하기'))) return; } catch(_) { return; }
   const existing = document.getElementById('atmDevNameBg'); if (existing) existing.remove();
   const bg = document.createElement('div');
   bg.id = 'atmDevNameBg';
