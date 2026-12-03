@@ -2403,7 +2403,7 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 414;
+const APP_VERSION = 415;
 const APP_VERSION_DATE = '04/12';
 function _appVerBadge() {
   let latest = 0;
@@ -8307,7 +8307,7 @@ function _nouSearch() {
     out.push({ p: p, why: why, s: m * 1000 + (h ? 500 + h.count * 5 : 0) + Math.min(200, pop[p.id] || 0) });
   });
   out.sort(function (a, b) { return b.s - a.s || String(a.p.name || '').localeCompare(String(b.p.name || ''), 'ko-KR'); });
-  return out.slice(0, 50);
+  return out;
 }
 
 // ---- 장바구니(CART) 다루기 ----
@@ -8487,17 +8487,13 @@ function _nouRowHtml(i, opts) {
   if (opts && opts.extra) sub.push('<span>' + esc(opts.extra) + '</span>');
   let memo = '';
   if (r.ci != null) {
-    const h = window._nou.hist[r.pid];
-    const chips = (h ? h.notes : []).filter(function (n) { return !_nouSameNotes(n, r.notes); }).slice(0, 3).map(function (n) {
-      return '<button type="button" class="nou-chip" onclick="nouNote(' + i + ', this.getAttribute(\'data-n\'), true)" data-n="' + esc(n) + '">' + esc(n) + '</button>';
-    }).join('');
     memo = '<div class="nou-memo">📝 <input type="text" value="' + esc(r.notes || '') + '" placeholder="메모 / Note (예: 3mm, 1kg bag)" onchange="nouNote(' + i + ', this.value)">' +
-      (chips ? '<div class="nou-chips">' + chips + '</div>' : '') + '</div>';
+      '</div>';   // (#415) 지난 메모 버튼은 뺌 · 메모 칸만
   }
   const corner = (opts && opts.star != null)
     ? '<button type="button" class="nou-star' + (opts.star ? ' on' : '') + '" title="즐겨찾기 / Favourite" onclick="nouStar(' + i + ')">' + (opts.star ? '★' : '☆') + '</button>'
     : (opts && opts.favRemove) ? '<button type="button" class="nou-x" title="즐겨찾기에서 빼기 / Remove favourite" onclick="nouFavRemove(' + i + ')">✕</button>'
-    : (r.ci != null) ? '<button type="button" class="nou-del" onclick="nouDel(' + i + ')">✕ 빼기</button>' : '';
+    : (r.ci != null) ? '<button type="button" class="nou-x" title="장바구니에서 빼기 / Remove" onclick="nouDel(' + i + ')">✕</button>' : '';
   return '<div class="nou-row' + (q > 0 && r.ci == null ? ' in' : '') + '" id="nouRow' + i + '">' +
     '<div class="nou-l1"><div class="nou-nm">' + esc(name) + (p && p.brand ? ' <small>· ' + esc(p.brand) + '</small>' : '') + '</div>' + corner + '</div>' +
     (sub.length ? '<div class="nou-sub">' + sub.join(' · ') + '</div>' : '') +
@@ -8515,7 +8511,9 @@ function _nouRenderCounts() {
   const info = document.getElementById('nouInfo');
   if (info) info.innerHTML = '🛒 <b>' + n + '</b>개 품목 / items';
   const btn = document.getElementById('nouBottomBtn');
-  if (btn) btn.textContent = st.tab === 'cart' ? '주문확인 / Confirm →' : '장바구니 보기 / View cart →';
+  if (btn) btn.textContent = '주문확인 / Confirm →';
+  const bar = document.getElementById('nouBar');
+  if (bar) bar.style.display = (st.tab === 'cart' && n > 0) ? '' : 'none';   // (#415) 하단 바는 장바구니 안에서만 · 다른 탭은 위쪽 🛒 로
 }
 function _nouRenderAll() {
   const st = window._nou; if (!st) return;
@@ -8578,7 +8576,7 @@ function _nouRenderAll() {
     const idle = !st.q && !st.cat;
     if (idle) h += '<div class="nou-hint">검색어를 넣거나 분류를 고르세요. 아래는 많이 나가는 품목입니다.<br>Type to search or pick a category.</div>';
     if (!res.length) h += '<div class="nou-empty">찾는 품목이 없습니다. 다른 말로 찾아 보세요.<br><small>No items found.</small></div>';
-    res.slice(0, idle ? 15 : 50).forEach(function (x) {
+    res.slice(0, idle ? 15 : (st.q ? 50 : 500)).forEach(function (x) {   // (#415) 분류만 고르면 그 분류 전부 · 검색어가 있으면 50개까지
       const hh = st.hist[x.p.id];
       const notes = (hh && hh.notes[0]) || '';
       rows.push({ pid: x.p.id, notes: notes, unit: _nouRowUnit(x.p.id, notes, _nouDefaultUnit(x.p, hh)) });
@@ -8617,9 +8615,9 @@ function _nouStyle() {
     '.nou-tabs button.on small { color:#F3E3D3; }',
     '.nou-search { margin-top:6px; }',
     '.nou-search input { width:100%; box-sizing:border-box; padding:10px 12px; font-size:16px; border:2px solid var(--brand); border-radius:8px; }',
-    '.nou-cats { display:flex; gap:4px; overflow-x:auto; padding:6px 0 2px; -webkit-overflow-scrolling:touch; }',
-    '.nou-cat { flex:0 0 auto; border:1px solid var(--line); background:#fff; border-radius:16px; padding:5px 11px; font-size:13px; font-weight:600; cursor:pointer; white-space:nowrap; }',
-    '.nou-cat small { font-weight:400; font-size:10px; color:var(--muted); margin-left:4px; }',
+    '.nou-cats { display:flex; gap:3px; padding:6px 0 2px; }',
+    '.nou-cat { flex:1 1 0; min-width:0; border:1px solid var(--line); background:#fff; border-radius:8px; padding:5px 0 4px; font-size:12px; font-weight:700; cursor:pointer; white-space:nowrap; line-height:1.2; letter-spacing:-0.3px; }',
+    '.nou-cat small { display:block; font-weight:400; font-size:9px; color:var(--muted); letter-spacing:0; }',
     '.nou-cat.on { background:#F0B400; border-color:#C99700; }',
     '.nou-cat.on small { color:#3A1D1D; }',
     '.nou-carthead { margin-top:6px; }',
@@ -8637,12 +8635,18 @@ function _nouStyle() {
     '.nou-useg { border:1px solid var(--line); background:#F5F2ED; color:var(--muted); border-radius:6px; padding:6px 7px; font-size:11px; font-weight:700; cursor:pointer; white-space:nowrap; }',
     '.nou-useg.on { background:var(--brand-dark); color:#fff; border-color:var(--brand-dark); }',
     '.nou-step { display:flex; align-items:center; flex:0 0 auto; }',
-    '.nou-step button { width:40px; height:40px; border:none; background:var(--brand-dark); color:#fff; font-size:22px; font-weight:700; border-radius:8px; cursor:pointer; line-height:1; }',
+    '.nou-step button { width:40px; height:40px; box-sizing:border-box; border:2px solid var(--brand-dark); background:transparent; color:var(--brand-dark); font-size:22px; font-weight:700; border-radius:8px; cursor:pointer; line-height:1; padding:0; }',
+    '.nou-step button:active { background:#F3E3D3; }',
+    // (#415) 새 주문 화면에서는 위쪽 줄에 ATM · Logout 만 (주문·주문내역 보기·거래처 이름 숨김 · 내역은 📋 탭으로)
+    'body.nou-on .nav .tab, body.nou-on .nav .cust-name { display:none !important; }',
+    'body.nou-on .nav { flex-wrap:nowrap !important; }',
+    'body.nou-on .nav .spacer { flex:1 1 auto !important; height:auto !important; }',
+    'body.nou-on .nav .util { margin-right:30px !important; }',
     '.nou-step input { width:54px; height:40px; box-sizing:border-box; margin:0 3px; text-align:center; font-size:17px; font-weight:800; border:1px solid var(--line); border-radius:6px; padding:0 2px; -moz-appearance:textfield; }',
     '.nou-step input::-webkit-outer-spin-button, .nou-step input::-webkit-inner-spin-button { -webkit-appearance:none; margin:0; }',
     '.nou-star { border:none; background:none; font-size:24px; line-height:1; color:#BBB; cursor:pointer; padding:0 2px; }',
     '.nou-star.on { color:#F0B400; }',
-    '.nou-x { border:none; background:none; color:#AAA; font-size:14px; cursor:pointer; padding:2px 4px; }',
+    '.nou-x { border:none; background:none; color:#999; font-size:18px; line-height:1; cursor:pointer; padding:4px 8px; margin:-4px -6px 0 0; }',
     '.nou-del { border:1px solid #C62828; background:#fff; color:#C62828; border-radius:6px; font-size:12px; font-weight:700; padding:4px 8px; cursor:pointer; white-space:nowrap; }',
     '.nou-memo { margin-top:6px; font-size:13px; }',
     '.nou-memo input { width:calc(100% - 26px); box-sizing:border-box; padding:7px 8px; font-size:14px; border:1px solid var(--line); border-radius:6px; }',
@@ -8713,7 +8717,7 @@ function viewOrderNew(cust) {
     restoreHtml +
     '<div id="nouList"></div>' +
     '<div class="nou-foot"><a href="javascript:nouSwitch(true)">↩ 예전 화면으로 / Old screen</a><a href="javascript:switchCustomerAccount()">🔄 다른 코드 사용 / Switch code</a></div>' +
-    '<div class="summary-bar"><div class="info" id="nouInfo"></div><button type="button" id="nouBottomBtn" onclick="nouBottom()"></button></div>';
+    '<div class="summary-bar" id="nouBar" style="display:none;"><div class="info" id="nouInfo"></div><button type="button" id="nouBottomBtn" onclick="nouBottom()"></button></div>';
   _nouRenderAll();
 }
 
