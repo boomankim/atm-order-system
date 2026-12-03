@@ -1420,7 +1420,25 @@ function _atmInvBaseGet() {
     return window._atmInvBaseMap;
   } catch (e) { console.warn('[#407] 재고 기준 만들기 실패:', e); return null; }
 }
-function saveInventoryDB(opLabel) {
+// ⭐ (2026-12-03 #413) 재고 숫자는 "값 덮어쓰기" 대신 "서버에서 +/− 더하기"
+//   이유: 기기 화면이 몇 초 전·끊긴 동안의 옛 숫자일 때, 그 품목 재고를 옛 숫자 기준 결과로 통째로 덮어써서
+//         다른 기기의 입고·출고·배송 차감이 사라졌음 (12/3 시뮬레이션: 척롤 3박스)
+//   방법: inventory/byProduct/<품목> 의 stock · receivedToday · deductedToday 는 (지금 − 기준) 만큼 increment
+//         월 실사 · 실사 되돌리기처럼 "이 값으로 맞춘다" 는 작업만 값 그대로 (absolute)
+//         날짜 넘김은 서버 트랜잭션으로 하루 한 번만 (_invRolloverServer)
+const _INV_DELTA_FIELDS = ['stock', 'receivedToday', 'deductedToday'];
+function _invInc(d) {
+  try { if (typeof firebase !== 'undefined' && firebase.database && firebase.database.ServerValue && firebase.database.ServerValue.increment) return firebase.database.ServerValue.increment(d); } catch(_){}
+  return null;
+}
+function _invRound(x) { return Math.round(x * 1e6) / 1e6; }
+// 날짜 넘김이 서버에 반영되기 전에 보낸 +/− 가 넘김에 섞이지 않게 · 넘김이 끝난 뒤 보냄
+function _invAfterRollover(fn) {
+  const p = window._atmRolloverPromise;
+  if (p && typeof p.then === 'function') p.then(fn, fn); else fn();
+}
+function saveInventoryDB(opLabel, opts) {
+  const _absolute = !!(opts && opts.absolute);
   _lastSaveTime = Date.now();
   if (window._atmTabLock && window._atmTabLock.isSecondary) {
     console.warn('[Tab Lock] 보조 탭 · 재고 저장 · 차단 · Firebase 저장 안 함');
@@ -1458,7 +1476,28 @@ function saveInventoryDB(opLabel) {
     Object.keys(now).forEach(function(p) {
       if (p.indexOf(pre) !== 0) return;
       seen[p] = 1;
-      if (now[p] !== base[p]) up['inventory/' + p] = JSON.parse(now[p]);
+      if (now[p] === base[p]) return;
+      // (#413) 품목 재고 → 숫자 칸은 +/− · 나머지 칸만 값으로
+      if (k === 'byProduct' && !_absolute && _invInc(0)) {
+        let nv = null, bv = null;
+        try { nv = JSON.parse(now[p]); } catch(_){}
+        try { bv = base[p] !== undefined ? JSON.parse(base[p]) : null; } catch(_){}
+        if (nv && typeof nv === 'object' && !Array.isArray(nv) && (!bv || (typeof bv === 'object' && !Array.isArray(bv)))) {
+          bv = bv || {};
+          Object.keys(nv).forEach(function(f) {
+            const a = nv[f], b = bv[f];
+            if (_INV_DELTA_FIELDS.indexOf(f) >= 0 && (typeof a === 'number' || a == null) && (typeof b === 'number' || b == null)) {
+              const d = _invRound((+a || 0) - (+b || 0));
+              if (d !== 0) up['inventory/' + p + '/' + f] = _invInc(d);
+            } else if (JSON.stringify(a) !== JSON.stringify(b)) {
+              up['inventory/' + p + '/' + f] = (a === undefined ? null : JSON.parse(JSON.stringify(a)));
+            }
+          });
+          Object.keys(bv).forEach(function(f) { if (!(f in nv)) up['inventory/' + p + '/' + f] = null; });
+          return;
+        }
+      }
+      up['inventory/' + p] = JSON.parse(now[p]);
     });
     Object.keys(base).forEach(function(p) {
       if (p.indexOf(pre) !== 0 || seen[p]) return;
@@ -1469,9 +1508,12 @@ function saveInventoryDB(opLabel) {
   window._atmInvBaseMap = now;
   if (!n) { console.info('[#407] 재고 저장 · 바뀐 곳 없음 [' + (opLabel || '') + ']'); return; }
   console.info('[#407] 재고 저장 [' + (opLabel || '') + '] · ' + n + '곳 · ' + Object.keys(up).slice(0, 6).join(', ') + (n > 6 ? ' …' : ''));
-  DB_REF.update(up).catch(function(e) {
-    console.error('재고 저장 오류:', e);
-    window._atmInvBaseMap = null;   // 다음 저장 때 스냅샷 기준으로 다시 비교
+  _invAfterRollover(function() {
+    _lastSaveTime = Date.now();
+    DB_REF.update(up).catch(function(e) {
+      console.error('재고 저장 오류:', e);
+      window._atmInvBaseMap = null;   // 다음 저장 때 스냅샷 기준으로 다시 비교
+    });
   });
 }
 
@@ -2361,7 +2403,7 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 412;
+const APP_VERSION = 413;
 const APP_VERSION_DATE = '03/12';
 function _appVerBadge() {
   let latest = 0;
@@ -20288,7 +20330,37 @@ function inventoryRolloverIfNeeded() {
     return;
   }
   if (inv.lastResetDate === today) return; // 이미 오늘자
+  if (inv.lastResetDate > today) return;    // (#413) 기기 시계가 늦음 · 거꾸로 넘기지 않음
+  _invRolloverApply(inv, today);
+  _invRolloverServer(today);
+}
 
+// (#413) 날짜 넘김을 서버에서 하루 한 번만 · 서버에 있는 최신 재고 기준으로
+//   전에는 그날 처음 켠 기기가 자기 화면 재고 전체를 서버에 덮어썼음 (옛 숫자면 다른 기기 변경이 사라짐)
+function _invRolloverServer(today) {
+  try { saveLocalDB(); } catch(_){}
+  // 이 기기에서 넘긴 결과를 기준으로 삼음 → 넘김 자체는 +/− 로 다시 보내지 않음
+  try { window._atmInvBaseMap = _atmInvFlatten(DB.inventory || {}); } catch(_){}
+  if (typeof DB_REF === 'undefined' || !DB_REF) return;
+  if (window._atmTabLock && window._atmTabLock.isSecondary) return;
+  _lastSaveTime = Date.now();
+  const p = DB_REF.child('inventory').transaction(function(cur) {
+    if (!cur || typeof cur !== 'object' || !cur.byProduct) return;   // 서버 값 없음 · 그만
+    if (cur.lastResetDate && cur.lastResetDate >= today) return;      // 다른 기기가 이미 넘김 · 그만
+    if (!cur.lastResetDate) { cur.lastResetDate = today; return cur; }
+    _invRolloverApply(cur, today);
+    return cur;
+  }).then(function(r) {
+    _lastSaveTime = Date.now();
+    try { console.info('[#413] 날짜 넘김 ' + today + ' · ' + (r && r.committed ? '이 기기가 서버에 반영' : '이미 다른 기기가 넘김')); } catch(_){}
+  }).catch(function(e) { console.error('[#413] 날짜 넘김 저장 실패:', e); })
+    .then(function() { if (window._atmRolloverPromise === p2) window._atmRolloverPromise = null; });
+  const p2 = p;
+  window._atmRolloverPromise = p2;
+}
+
+function _invRolloverApply(inv, today) {
+  if (!inv.byProduct) inv.byProduct = {};
   // ⭐ (2026-09-02 밤작업#329) 롤오버 직전 · 종료된 날의 byProduct 스냅샷 저장
   //   dailyHistory[어제 날짜] = { savedAt, byProduct: {...} }
   //   과거 재고 조회 · 읽기 전용 표시용
@@ -20349,7 +20421,6 @@ function inventoryRolloverIfNeeded() {
     }
   } catch (eW) { console.warn('[#401] 작업육 차감 기록 정리 실패:', eW); }
   inv.lastResetDate = today;
-  saveInventoryDB('날짜 넘김');   // (#407) 재고만 저장
 }
 
 // 품목 항목 초기화 (없으면 생성)
@@ -21333,7 +21404,7 @@ window.inventoryUndoStocktake = async function() {
   if (u.prevHistory) DB.inventory.stocktakeHistory[today] = JSON.parse(JSON.stringify(u.prevHistory));
   else delete DB.inventory.stocktakeHistory[today];
   delete DB.inventory.stocktakeUndo;
-  saveInventoryDB('실사 되돌리기');
+  saveInventoryDB('실사 되돌리기', { absolute: true });
   try { auditLogAdd('↩ 월 실사 되돌리기 (' + today + ') · ' + n + '개 품목 실사 전 재고로'); } catch(_){}
   showToast('↩ 오늘 실사를 되돌렸습니다');
   try { inventoryCloseVarianceCard(); } catch(_){}
@@ -21771,7 +21842,7 @@ window.inventoryApplyStocktakeBulk = function() {
     autoZeroPids: Object.keys(byPid).filter(k => byPid[k].notEntered),
   };
   DB.inventory.stocktakeHistory[today] = entry;
-  saveInventoryDB('실사 일괄');
+  saveInventoryDB('실사 일괄', { absolute: true });   // (#413) 실사 = 이 값으로 맞춤
   if (typeof DB_REF !== 'undefined' && DB_REF) {
     try { _lastSaveTime = Date.now(); DB_REF.child('inventory/stocktakeHistory').update({ [today]: entry }); } catch(_){}
   }
@@ -22544,7 +22615,7 @@ window.inventoryAutoApplyOneOrder = function(orderId) {
     if (typeof inventoryRolloverIfNeeded === 'function') inventoryRolloverIfNeeded();
     const inv = DB.inventory;
     const _rolled = inv.lastResetDate !== _resetBefore;
-    if (inv.deductedOrders[orderId]) { if (_rolled) { try { saveLocalDB(); if (DB_REF) { _lastSaveTime = Date.now(); DB_REF.child('inventory').set(DB.inventory); } } catch(_){} } return { ok:true, skipped:true }; } // 이미 차감됨
+    if (inv.deductedOrders[orderId]) { return { ok:true, skipped:true }; } // 이미 차감됨 (#413 날짜 넘김은 inventoryRolloverIfNeeded 가 서버에 따로 반영)
     const o = DB.orders.find(x => x.id === orderId);
     if (!o) return { ok:false };
     if (o.status !== 'delivered') return { ok:false };
@@ -22602,6 +22673,7 @@ window.inventoryAutoApplyOneOrder = function(orderId) {
     ]);
     let deductedProducts = 0;
     const _touchedPids = [];
+    const _touchedTotal = {};   // (#413) 품목별 뺀 박스 → 서버에서 −
     allPids.forEach(pid => {
       const p = DB.products.find(x => x.id === pid);
       if (!p) return;
@@ -22617,6 +22689,7 @@ window.inventoryAutoApplyOneOrder = function(orderId) {
         e.stock = (e.stock || 0) - total;  // 마이너스 허용
         deductedProducts++;
         _touchedPids.push(pid);
+        _touchedTotal[pid] = total;
       }
     });
 
@@ -22634,15 +22707,29 @@ window.inventoryAutoApplyOneOrder = function(orderId) {
     saveLocalDB();
     if (DB_REF) {
       _lastSaveTime = Date.now();
-      if (_rolled) {
-        DB_REF.child('inventory').set(DB.inventory).catch(e => console.error('재고 저장 실패:', e));
-      } else {
-        const _up = {};
-        _touchedPids.forEach(pid => { _up['byProduct/' + pid] = inv.byProduct[pid]; });
-        _up['deductedOrders/' + orderId] = inv.deductedOrders[orderId];
-        if (inv.workedMeatDeductions[orderId]) _up['workedMeatDeductions/' + orderId] = inv.workedMeatDeductions[orderId];
+      const _up = {};
+      const _canInc = !!_invInc(0);
+      _touchedPids.forEach(pid => {
+        if (_canInc) {
+          _up['byProduct/' + pid + '/stock'] = _invInc(-_invRound(_touchedTotal[pid]));
+          _up['byProduct/' + pid + '/deductedToday'] = _invInc(_invRound(_touchedTotal[pid]));
+        } else _up['byProduct/' + pid] = inv.byProduct[pid];
+      });
+      _up['deductedOrders/' + orderId] = inv.deductedOrders[orderId];
+      if (inv.workedMeatDeductions[orderId]) _up['workedMeatDeductions/' + orderId] = inv.workedMeatDeductions[orderId];
+      // 이 기기의 비교 기준도 같이 맞춤 → 다음 저장 때 같은 차감을 또 보내지 않게
+      try {
+        const bm = _atmInvBaseGet();
+        if (bm) {
+          _touchedPids.forEach(pid => { bm['byProduct/' + pid] = JSON.stringify(inv.byProduct[pid]); });
+          bm['deductedOrders/' + orderId] = JSON.stringify(inv.deductedOrders[orderId]);
+          if (inv.workedMeatDeductions[orderId]) bm['workedMeatDeductions/' + orderId] = JSON.stringify(inv.workedMeatDeductions[orderId]);
+        }
+      } catch(_){}
+      _invAfterRollover(function() {
+        _lastSaveTime = Date.now();
         DB_REF.child('inventory').update(_up).catch(e => console.error('재고 저장 실패:', e));
-      }
+      });
     }
     return { ok:true, deductedProducts, workedMeat: perOrderMappings.length };
   } catch(e) {
