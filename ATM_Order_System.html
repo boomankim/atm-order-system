@@ -2403,8 +2403,8 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 413;
-const APP_VERSION_DATE = '03/12';
+const APP_VERSION = 414;
+const APP_VERSION_DATE = '04/12';
 function _appVerBadge() {
   let latest = 0;
   try { latest = +((DB && DB.settings && DB.settings.appLatestVersion) || 0); } catch(_){}
@@ -2491,6 +2491,7 @@ function route() {
   // ⭐ (2026-07-30) 화면 이동 시 잔여 width 클래스 초기화 — narrow(주문)/medium(홈)
   //   viewOrder 가 'narrow' 를 추가한 뒤 다른 화면으로 가도 클래스가 남아있는 문제 방지
   _appEl.classList.remove('narrow', 'medium');
+  try { document.body.classList.remove('nou-on'); } catch(_){}   // (#414) 새 주문 화면 전용 표시 해제
   _appEl.innerHTML = '';
   // 홈은 medium(1200px) 로 살짝 좁게 — 카드 위주라 너무 넓으면 허전
   if (path === 'home') _appEl.classList.add('medium');
@@ -8157,6 +8158,565 @@ function officeCartDraftDismiss(k, updatedAt) {
   } catch(_){}
 }
 
+// =========================================================================
+// ⭐ (2026-12-03 밤작업#414) 거래처 새 주문 화면 · 1차 = BMK 한 곳만
+//   · 거래처가 자기 링크·코드로 들어왔을 때(CUSTOMER_MODE)만 · 사무실 대리 입력 화면은 기존 그대로
+//   · 탭: ⭐ 즐겨찾기 · 🔁 지난 주문 · 🔍 전체 품목 · 📋 내역(기존 주문내역 화면) + 🛒 장바구니
+//   · 장바구니 = 기존 CART (productId · unit · quantity · notes) · 저장 = 기존 saveCartDraft
+//   · [주문확인] 이후 = 기존 goToOrderConfirm → viewOrderConfirm → submitOrder 그대로 (데이터 구조 변경 없음)
+//   · [예전 화면으로] = 이 기기에만 기억 (localStorage atm_nou_off) · 시험 기간 전용
+// =========================================================================
+const NOU_CUSTOMERS = ['c_xero_meatworldeastw'];   // BMK (MEAT WORLD EASTWOOD)
+const NOU_OFF_KEY = 'atm_nou_off';
+const NOU_UNITS = ['박스', '작업중량', '팩'];
+const NOU_UNIT_BTN = { '박스': 'BOX 박스', '작업중량': 'KG', '팩': 'PACK 팩' };
+const NOU_UNIT_SHORT = { '박스': '박스', '작업중량': 'kg', '팩': '팩' };
+const NOU_FEE = /원밋|작업비|cutting fee|zero=>|발란스 수정|진공필름|vacumm|vacuum/i;   // 작업비 등 · 거래처에 안 보임
+const NOU_NUMITEM = /^\s*\d{5,}/;                                                        // 번호 품목 (16529 CHUCK EYE ROLL …) · 검색에서 숨김
+const NOU_CATS = [['', '전체', 'All'], ['소고기', '소고기', 'Beef'], ['와규', '와규', 'Wagyu'], ['돼지고기', '돼지', 'Pork'], ['작업육', '작업육', 'Sliced'], ['가공', '가공육', 'Cured'], ['기타', '기타', 'Other']];
+const NOU_MAIN_CUTS = ['소고기', '와규', '돼지고기', '작업육', '가공육', '가공품'];
+const NOU_SYN = [
+  [/아이\s*라운드|eye\s*round/gi, 'eyeround'],
+  [/비프|beef/gi, '소'],
+  [/타라/g, 'tara'], [/오크데일/g, 'oakdale'], [/조스데일/g, 'josdale'],
+  [/샤브\s*샤브/g, '샤브'], [/샤브\s*용/g, '샤브'], [/샤브/g, '샤브샤브'],
+  [/불고기\s*용/g, '불고기'],
+  [/돈\s*등심/g, '등심'], [/앞다리/g, '전지'], [/차돌박이/g, '차돌'],
+  [/슬라이스|slice/gi, '슬라이스']
+];
+const NOU_REL_RAW = [
+  ['불고기', 'bulgogi', '너클 슬라이스', 'knuckle slice', '척 슬라이스', 'chuck slice', 'beef slice mart'],
+  ['샤브', 'shabu'],
+  ['la갈비', 'la 갈비', 'la cut', 'short rib la', '엘에이갈비'],
+  ['찜갈비', '갈비찜', '갈비 절단', 'short ribs cut', 'ribs cut'],
+  ['갈비', 'short rib', 'ribs'],
+  ['삼겹', 'belly', '대패'], ['목살', '목심', 'collar'], ['제육', '목살 슬라이스', '전지 슬라이스', 'collarbutt slice', 'shoulder slice'],
+  ['등심', 'loin', 'backstrap', 'beckstrap', 'striploin', '채끝', 'cube roll', '큐브롤'],
+  ['차돌', 'pe brisket', 'peb'], ['우삼겹', 'navel'], ['양지', 'point end', 'brisket'],
+  ['홍두깨', 'eye round', '육회', '육전'], ['부채살', 'oyster blade'], ['사태', 'shank', 'shin', 'conical'],
+  ['꼬리', 'tail'], ['사골', 'marrow', 'femur'], ['곱창', 'intestine'], ['대창', 'large intestine'], ['막창', 'rectum', 'omasum'],
+  ['천엽', 'abomasum'], ['깐양', '특양', 'tripe', 'honeycomb'], ['우설', '혀', 'tongue'], ['전지', '앞다리', 'shoulder'],
+  ['항정', 'jowl'], ['돈까스', '돈가스', 'donkastu', 'katsu'], ['민스', '다짐', 'mince'], ['너클', 'knuckle'],
+  ['척롤', 'chuck roll', 'chuck eye'], ['살치', 'chuck tail'], ['안창', 'inside skirt'], ['치마', 'flank', 'flap'],
+  ['꽃등심', 'rib eye', 'ribeye'], ['안심', 'tenderloin', 'tender loin'], ['우둔', 'topside'], ['족', 'trotter', 'hock', 'feet'],
+  ['머리', 'head', 'skull'], ['목뼈', 'neck bone'], ['스지', 'tendon'], ['선지', 'blood'], ['소세지', '소시지', 'kransky', 'sausage'],
+  ['오리', 'duck'], ['양고기', 'lamb'], ['염소', 'goat'], ['백립', 'back rib'], ['볼살', 'cheek'], ['우족', 'ox feet', 'beef feet']
+];
+let _nouRel = null;
+window._nou = null;        // { custId, tab, q, cat, units:{}, hist, last, pop, restoreSeen }
+window._nouRows = [];      // 지금 화면에 그려진 줄 (버튼이 번호로 가리킴)
+
+function _nouEligible(custId) {
+  return !!CUSTOMER_MODE && String(CUSTOMER_MODE) === String(custId) && NOU_CUSTOMERS.indexOf(String(custId)) >= 0;
+}
+function _nouEnabled(custId) {
+  if (!_nouEligible(custId)) return false;
+  try { return localStorage.getItem(NOU_OFF_KEY) !== '1'; } catch (_) { return true; }
+}
+window.nouSwitch = function (toOld) {
+  try { if (toOld) localStorage.setItem(NOU_OFF_KEY, '1'); else localStorage.removeItem(NOU_OFF_KEY); } catch (_) {}
+  try { auditLogAdd('🖥 거래처 주문 화면 전환: ' + (toOld ? '예전 화면으로' : '새 화면으로') + ' (' + (CUSTOMER_MODE || '') + ')'); } catch (_) {}
+  try { window.scrollTo(0, 0); } catch (_) {}
+  route();
+};
+
+function _nouNorm(s) { return String(s || '').toLowerCase().replace(/[\s\-_/().,·+*'"[\]:;~!?]/g, ''); }
+function _nouSyn(s) { let x = ' ' + String(s || '') + ' '; NOU_SYN.forEach(function (r) { x = x.replace(r[0], r[1]); }); return x.trim(); }
+function _nouKey(pid, notes) { return pid + '|' + normalizeFavNotes(notes || '').toLowerCase(); }
+function _nouSameNotes(a, b) { return normalizeFavNotes(a || '').toLowerCase() === normalizeFavNotes(b || '').toLowerCase(); }
+function _nouProd(pid) { return (DB.products || []).find(function (x) { return x && x.id === pid; }); }
+function _nouQty(v) { const n = parseFloat(v); return (isNaN(n) || n <= 0) ? 0 : Math.round(n * 100) / 100; }
+function _nouOrderTime(o) { return String((o && (o.createdAt || o.orderDate)) || ''); }
+function _nouDefaultUnit(p, h) {
+  let best = '', n = -1;
+  if (h) Object.keys(h.units).forEach(function (u) { if (NOU_UNITS.indexOf(u) >= 0 && h.units[u] > n) { n = h.units[u]; best = u; } });
+  if (best) return best;
+  const cut = (p && p.cut) || '';
+  if (cut === '가공육' || cut === '가공품') return '팩';
+  if (cut === '작업육') return '작업중량';
+  return '박스';
+}
+// 이 거래처의 지난 주문 80건 → 품목별 횟수·단위·메모 / 가장 최근 주문 / 최근 60일 인기 품목
+function _nouBuildHistory(custId) {
+  const hist = {};
+  const mine = (DB.orders || []).filter(function (o) { return o && o.customerId === custId && o.status !== 'cancelled'; })
+    .sort(function (a, b) { return _nouOrderTime(b).localeCompare(_nouOrderTime(a)); });
+  mine.slice(0, 80).forEach(function (o) {
+    (o.items || []).forEach(function (it) {
+      if (!it || !it.productId) return;
+      const h = hist[it.productId] || (hist[it.productId] = { count: 0, units: {}, notes: [] });
+      h.count++;
+      const u = it.unit || '박스';
+      h.units[u] = (h.units[u] || 0) + 1;
+      const nt = normalizeFavNotes(it.notes || '');
+      if (nt && !h.notes.some(function (x) { return _nouSameNotes(x, nt); })) h.notes.push(nt);
+    });
+  });
+  const last = mine.find(function (o) { return o.status !== 'merged' && Array.isArray(o.items) && o.items.length > 0; }) || null;
+  const pop = {};
+  const since = new Date(Date.now() - 60 * 86400000).toISOString();
+  (DB.orders || []).forEach(function (o) {
+    if (!o || _nouOrderTime(o) < since) return;
+    (o.items || []).forEach(function (it) { if (it && it.productId) pop[it.productId] = (pop[it.productId] || 0) + 1; });
+  });
+  return { hist: hist, last: last, pop: pop };
+}
+function _nouRelGroups() {
+  if (!_nouRel) _nouRel = NOU_REL_RAW.map(function (g) { return g.map(function (t) { return _nouNorm(_nouSyn(t)); }); });
+  return _nouRel;
+}
+function _nouExpandQuery(qn) {
+  const strong = {}, weak = {};
+  if (!qn || (/^[a-z0-9]+$/.test(qn) && qn.length < 3)) return { strong: [], weak: [] };   // 짧은 영어(LA 등)는 낱말로만
+  _nouRelGroups().forEach(function (g) {
+    const exact = g.indexOf(qn) >= 0;
+    const hit = exact || g.some(function (t) { return t && ((qn.length >= 2 && t.indexOf(qn) >= 0) || (t.length >= 2 && qn.indexOf(t) >= 0)); });
+    if (hit) g.forEach(function (t) { if (t && t !== qn) (exact ? strong : weak)[t] = 1; });
+  });
+  Object.keys(strong).forEach(function (t) { delete weak[t]; });
+  return { strong: Object.keys(strong), weak: Object.keys(weak) };
+}
+function _nouHiddenInSearch(p) {
+  return !p || !p.active || NOU_FEE.test(p.name || '') || NOU_NUMITEM.test(p.name || '');
+}
+function _nouSearch() {
+  const st = window._nou, hst = st.hist, pop = st.pop;
+  const qn = _nouNorm(_nouSyn(st.q || ''));
+  const rel = _nouExpandQuery(qn);
+  const shortEn = /^[a-z0-9]+$/.test(qn) && qn.length < 3;
+  const out = [];
+  (DB.products || []).forEach(function (p) {
+    if (_nouHiddenInSearch(p)) return;
+    const cut = p.cut || '';
+    if (st.cat === '기타') { if (NOU_MAIN_CUTS.indexOf(cut) >= 0) return; }
+    else if (st.cat === '가공') { if (cut !== '가공육' && cut !== '가공품') return; }
+    else if (st.cat && cut !== st.cat) return;
+    const name = _nouNorm(_nouSyn((p.name || '') + ' ' + (p.brand || '')));
+    const h = hst[p.id];
+    const notes = h ? _nouNorm(h.notes.join(' ')) : '';
+    let m = 0, why = '';
+    if (qn) {
+      if (shortEn) { const ws = String(p.name || '').toLowerCase().split(/[^a-z0-9가-힣]+/); if (ws.indexOf(qn) >= 0 || ws.some(function (w) { return w.indexOf(qn) === 0 && /[가-힣]/.test(w); })) m = 3.2; else if (ws.some(function (w) { return w.indexOf(qn) === 0; })) m = 3; }
+      else if (name.indexOf(qn) >= 0) m = 3;
+      else if (rel.strong.some(function (t) { return name.indexOf(t) >= 0; })) { m = 2.5; why = '연관 / related'; }
+      else if (notes && notes.indexOf(qn) >= 0) { m = 2.5; why = '내 메모 / my note'; }
+      else if (rel.weak.some(function (t) { return name.indexOf(t) >= 0; })) { m = 2; why = '연관 / related'; }
+      else { let g = 0, t = 0; for (let i = 0; i < qn.length - 1; i++) { t++; if (name.indexOf(qn.slice(i, i + 2)) >= 0) g++; } if (t && g / t >= 0.6) { m = 1; why = '비슷함 / similar'; } }
+      if (!m) return;
+    }
+    out.push({ p: p, why: why, s: m * 1000 + (h ? 500 + h.count * 5 : 0) + Math.min(200, pop[p.id] || 0) });
+  });
+  out.sort(function (a, b) { return b.s - a.s || String(a.p.name || '').localeCompare(String(b.p.name || ''), 'ko-KR'); });
+  return out.slice(0, 50);
+}
+
+// ---- 장바구니(CART) 다루기 ----
+function _nouFind(pid, unit, notes) {
+  return CART.findIndex(function (c) { return c && c.productId === pid && (c.unit || '박스') === unit && _nouSameNotes(c.notes, notes); });
+}
+function _nouRowUnit(pid, notes, defUnit) {
+  const st = window._nou, k = _nouKey(pid, notes);
+  if (st.units[k]) return st.units[k];
+  const inCart = CART.find(function (c) { return c && c.productId === pid && _nouSameNotes(c.notes, notes); });
+  if (inCart && NOU_UNITS.indexOf(inCart.unit) >= 0) return inCart.unit;
+  return defUnit || '박스';
+}
+function _nouMergeDup() {   // 같은 품목+단위+메모가 두 줄이면 한 줄로
+  for (let i = 0; i < CART.length; i++) {
+    for (let j = CART.length - 1; j > i; j--) {
+      const a = CART[i], b = CART[j];
+      if (a && b && a.productId === b.productId && (a.unit || '박스') === (b.unit || '박스') && _nouSameNotes(a.notes, b.notes)) {
+        a.quantity = _nouQty((Number(a.quantity) || 0) + (Number(b.quantity) || 0));
+        CART.splice(j, 1);
+      }
+    }
+  }
+}
+function _nouSave() {
+  const st = window._nou;
+  if (!st) return;
+  try { saveCartDraft(st.custId); } catch (e) { console.warn('[#414] 장바구니 저장 실패:', e); }
+}
+function _nouSetCart(pid, unit, notes, qty) {
+  const i = _nouFind(pid, unit, notes);
+  if (qty <= 0) { if (i >= 0) CART.splice(i, 1); return; }
+  if (i >= 0) CART[i].quantity = qty;
+  else CART.push({ productId: pid, unit: unit, quantity: qty, actualWeightKg: null, notes: normalizeFavNotes(notes || '') });
+}
+window.nouTab = function (t) {
+  const st = window._nou; if (!st) return;
+  if (t === 'orders') { _nouSave(); location.hash = '#myOrders'; return; }
+  st.tab = t;
+  _nouRenderAll();
+  try { window.scrollTo(0, 0); } catch (_) {}
+  if (t === 'search') { /* 검색 칸은 직접 눌러야 자판이 뜸 (자동으로 띄우지 않음) */ }
+};
+window.nouStep = function (i, d) {
+  const r = window._nouRows[i]; if (!r) return;
+  if (r.ci != null) {
+    const it = CART[r.ci]; if (!it) return;
+    const q = _nouQty((Number(it.quantity) || 0) + d);
+    if (q <= 0) CART.splice(r.ci, 1); else it.quantity = q;
+  } else {
+    const idx = _nouFind(r.pid, r.unit, r.notes);
+    const q = _nouQty((idx >= 0 ? (Number(CART[idx].quantity) || 0) : 0) + d);
+    _nouSetCart(r.pid, r.unit, r.notes, q);
+  }
+  _nouSave();
+  _nouRenderAll();
+};
+window.nouSetQty = function (i, v, el) {
+  const r = window._nouRows[i]; if (!r) return;
+  const q = _nouQty(v);
+  if (r.ci != null) {
+    const it = CART[r.ci]; if (!it) return;
+    if (q <= 0) { CART.splice(r.ci, 1); _nouSave(); _nouRenderAll(); return; }
+    it.quantity = q;
+  } else {
+    _nouSetCart(r.pid, r.unit, r.notes, q);
+    const row = document.getElementById('nouRow' + i);
+    if (row) row.classList.toggle('in', q > 0);
+  }
+  if (el) el.value = q > 0 ? q : '';
+  _nouSave();
+  _nouRenderCounts();   // 줄 전체를 다시 그리지 않음 (바로 옆 버튼을 누르는 중일 수 있음)
+};
+window.nouUnit = function (i, u) {
+  const r = window._nouRows[i]; if (!r || NOU_UNITS.indexOf(u) < 0) return;
+  if (r.ci != null) {
+    const it = CART[r.ci]; if (!it) return;
+    it.unit = u;
+    window._nou.units[_nouKey(it.productId, it.notes)] = u;
+  } else {
+    const idx = _nouFind(r.pid, r.unit, r.notes);
+    if (idx >= 0) CART[idx].unit = u;    // 담긴 수량도 새 단위로 옮김
+    window._nou.units[_nouKey(r.pid, r.notes)] = u;
+  }
+  _nouMergeDup();
+  _nouSave();
+  _nouRenderAll();
+};
+window.nouDel = function (i) {
+  const r = window._nouRows[i]; if (!r || r.ci == null || !CART[r.ci]) return;
+  CART.splice(r.ci, 1);
+  _nouSave();
+  _nouRenderAll();
+};
+window.nouNote = function (i, v, rerender) {
+  const r = window._nouRows[i]; if (!r || r.ci == null || !CART[r.ci]) return;
+  const before = CART.length;
+  CART[r.ci].notes = normalizeFavNotes(v || '');
+  _nouMergeDup();
+  _nouSave();
+  if (rerender || CART.length !== before) _nouRenderAll();
+};
+window.nouAllLast = function () {
+  const st = window._nou; if (!st || !st.last) return;
+  let n = 0;
+  (st.last.items || []).forEach(function (it) {
+    const p = it && _nouProd(it.productId);
+    if (!p || !p.active || NOU_FEE.test(p.name || '')) return;
+    const q = _nouQty(it.quantity);
+    if (q <= 0) return;
+    const u = NOU_UNITS.indexOf(it.unit) >= 0 ? it.unit : '박스';
+    _nouSetCart(it.productId, u, it.notes || '', q);
+    st.units[_nouKey(it.productId, it.notes)] = u;
+    n++;
+  });
+  _nouSave();
+  _nouRenderAll();
+  try { showToast('🛒 ' + n + '개 품목을 담았습니다 / ' + n + ' items added', 2500); } catch (_) {}
+};
+window.nouStar = function (i) {
+  const st = window._nou; const r0 = window._nouRows[i]; if (!st || !r0) return;
+  const pid = r0.pid;
+  const cust = (DB.customers || []).find(function (c) { return c && c.id === st.custId; });
+  if (!cust) return;
+  const has = getFavoriteProductIds(cust).indexOf(pid) >= 0;
+  if (!has) {
+    addFavoritePair(cust, pid, '');
+    try { showToast('⭐ 즐겨찾기에 추가 / Added to favourites', 2000); } catch (_) {}
+  } else if (findFavoritePair(cust, pid, '') >= 0) {
+    removeFavoritePair(cust, pid, '');
+    try { showToast('즐겨찾기에서 뺐습니다 / Removed', 2000); } catch (_) {}
+  } else {
+    try { showToast('메모가 붙은 즐겨찾기입니다 · ⭐ 탭에서 ✕ 로 뺄 수 있습니다', 3500); } catch (_) {}
+    return;
+  }
+  try { saveEntityField('customers', cust.id, 'favoritePairs'); } catch (e) { console.warn(e); }
+  _nouRenderAll();
+};
+window.nouFavRemove = function (i) {
+  const r = window._nouRows[i]; const st = window._nou; if (!r || !st) return;
+  const cust = (DB.customers || []).find(function (c) { return c && c.id === st.custId; });
+  if (!cust) return;
+  const p = _nouProd(r.pid);
+  if (!confirm('즐겨찾기에서 뺄까요?\nRemove from favourites?\n\n' + ((p && p.name) || '') + (r.notes ? ' (' + r.notes + ')' : ''))) return;
+  if (removeFavoritePair(cust, r.pid, r.notes || '')) {
+    try { saveEntityField('customers', cust.id, 'favoritePairs'); } catch (e) { console.warn(e); }
+  }
+  _nouRenderAll();
+};
+window.nouClearCart = function () {
+  if (!confirm('장바구니를 모두 비울까요?\nClear the cart?')) return;
+  CART = [];
+  try { clearCartDraft(); } catch (_) {}
+  const el = document.getElementById('deliveryNotes'); if (el && el.value) _nouSave();   // 요청 사항은 남김
+  _nouRenderAll();
+};
+window.nouBottom = function () {
+  const st = window._nou; if (!st) return;
+  if (st.tab !== 'cart') { window.nouTab('cart'); return; }
+  goToOrderConfirm(st.custId);
+};
+
+// ---- 그리기 ----
+function _nouRowHtml(i, opts) {
+  const r = window._nouRows[i];
+  const p = _nouProd(r.pid);
+  const name = p ? p.name : '(품목없음)';
+  const esc = escapeHtmlSimple;
+  let q = 0;
+  if (r.ci != null) q = Number(CART[r.ci].quantity) || 0;
+  else { const idx = _nouFind(r.pid, r.unit, r.notes); q = idx >= 0 ? (Number(CART[idx].quantity) || 0) : 0; }
+  const seg = NOU_UNITS.map(function (u) {
+    return '<button type="button" class="nou-useg' + (u === r.unit ? ' on' : '') + '" onclick="nouUnit(' + i + ',\'' + u + '\')">' + NOU_UNIT_BTN[u] + '</button>';
+  }).join('');
+  const sub = [];
+  if (r.ci == null && r.notes) sub.push('<span class="nou-memo-tag">📝 ' + esc(r.notes) + '</span>');
+  if (opts && opts.extra) sub.push('<span>' + esc(opts.extra) + '</span>');
+  let memo = '';
+  if (r.ci != null) {
+    const h = window._nou.hist[r.pid];
+    const chips = (h ? h.notes : []).filter(function (n) { return !_nouSameNotes(n, r.notes); }).slice(0, 3).map(function (n) {
+      return '<button type="button" class="nou-chip" onclick="nouNote(' + i + ', this.getAttribute(\'data-n\'), true)" data-n="' + esc(n) + '">' + esc(n) + '</button>';
+    }).join('');
+    memo = '<div class="nou-memo">📝 <input type="text" value="' + esc(r.notes || '') + '" placeholder="메모 / Note (예: 3mm, 1kg bag)" onchange="nouNote(' + i + ', this.value)">' +
+      (chips ? '<div class="nou-chips">' + chips + '</div>' : '') + '</div>';
+  }
+  const corner = (opts && opts.star != null)
+    ? '<button type="button" class="nou-star' + (opts.star ? ' on' : '') + '" title="즐겨찾기 / Favourite" onclick="nouStar(' + i + ')">' + (opts.star ? '★' : '☆') + '</button>'
+    : (opts && opts.favRemove) ? '<button type="button" class="nou-x" title="즐겨찾기에서 빼기 / Remove favourite" onclick="nouFavRemove(' + i + ')">✕</button>'
+    : (r.ci != null) ? '<button type="button" class="nou-del" onclick="nouDel(' + i + ')">✕ 빼기</button>' : '';
+  return '<div class="nou-row' + (q > 0 && r.ci == null ? ' in' : '') + '" id="nouRow' + i + '">' +
+    '<div class="nou-l1"><div class="nou-nm">' + esc(name) + (p && p.brand ? ' <small>· ' + esc(p.brand) + '</small>' : '') + '</div>' + corner + '</div>' +
+    (sub.length ? '<div class="nou-sub">' + sub.join(' · ') + '</div>' : '') +
+    '<div class="nou-l2"><div class="nou-usegs">' + seg + '</div>' +
+      '<div class="nou-step"><button type="button" onclick="nouStep(' + i + ',-1)" aria-label="minus">−</button>' +
+      '<input type="number" inputmode="decimal" min="0" step="0.5" value="' + (q > 0 ? q : '') + '" placeholder="0" onfocus="this.select()" onchange="nouSetQty(' + i + ', this.value, this)">' +
+      '<button type="button" onclick="nouStep(' + i + ',1)" aria-label="plus">+</button></div></div>' +
+    memo + '</div>';
+}
+function _nouRenderCounts() {
+  const st = window._nou; if (!st) return;
+  const n = CART.length;
+  const b = document.getElementById('nouBadge');
+  if (b) { b.textContent = n; b.classList.toggle('zero', n === 0); }
+  const info = document.getElementById('nouInfo');
+  if (info) info.innerHTML = '🛒 <b>' + n + '</b>개 품목 / items';
+  const btn = document.getElementById('nouBottomBtn');
+  if (btn) btn.textContent = st.tab === 'cart' ? '주문확인 / Confirm →' : '장바구니 보기 / View cart →';
+}
+function _nouRenderAll() {
+  const st = window._nou; if (!st) return;
+  const list = document.getElementById('nouList'); if (!list) return;
+  const cust = (DB.customers || []).find(function (c) { return c && c.id === st.custId; });
+  if (!cust) return;
+  const esc = escapeHtmlSimple;
+  ['fav', 'last', 'search', 'cart'].forEach(function (t) {
+    const b = document.getElementById('nouTab_' + t); if (b) b.classList.toggle('on', st.tab === t);
+  });
+  const sb = document.getElementById('nouSearchBox'); if (sb) sb.style.display = st.tab === 'search' ? '' : 'none';
+  const ch = document.getElementById('nouCartHead'); if (ch) ch.style.display = st.tab === 'cart' ? '' : 'none';
+  if (st.tab === 'search') {
+    const cats = document.getElementById('nouCats');
+    if (cats) cats.innerHTML = NOU_CATS.map(function (c) {
+      return '<button type="button" class="nou-cat' + (st.cat === c[0] ? ' on' : '') + '" onclick="window._nou.cat=\'' + c[0] + '\'; _nouRenderAll();">' + c[1] + '<small>' + c[2] + '</small></button>';
+    }).join('');
+  }
+  const rows = window._nouRows = [];
+  let h = '';
+  if (st.tab === 'fav') {
+    const pairs = (Array.isArray(cust.favoritePairs) ? cust.favoritePairs : []).map(function (pair) {
+      if (!pair || !pair.productId) return null;
+      const p = _nouProd(pair.productId);
+      if (!p || !p.active) return null;
+      return { p: p, notes: normalizeFavNotes(pair.notes) };
+    }).filter(Boolean);
+    pairs.sort(function (a, b) {
+      const c = compareCut(a.p.cut, b.p.cut); if (c !== 0) return c;
+      const n = String(a.p.name || '').localeCompare(String(b.p.name || ''), 'ko-KR'); if (n !== 0) return n;
+      return a.notes.localeCompare(b.notes, 'ko-KR');
+    });
+    if (!pairs.length) h = '<div class="nou-empty">즐겨찾기가 아직 없습니다.<br>주문하면 자동으로 추가됩니다 · 🔍 전체 품목에서 ☆ 를 눌러도 됩니다.<br><small>No favourites yet. Items you order are added automatically.</small></div>';
+    else h = '<div class="nou-hint">＋ 를 누르면 바로 장바구니에 담깁니다 / Tap + to add to cart</div>';
+    pairs.forEach(function (x) {
+      rows.push({ pid: x.p.id, notes: x.notes, unit: _nouRowUnit(x.p.id, x.notes, _nouDefaultUnit(x.p, st.hist[x.p.id])) });
+      h += _nouRowHtml(rows.length - 1, { favRemove: true });
+    });
+  } else if (st.tab === 'last') {
+    const last = st.last;
+    const items = last ? (last.items || []).filter(function (it) { const p = it && _nouProd(it.productId); return p && p.active && !NOU_FEE.test(p.name || ''); }) : [];
+    if (!items.length) h = '<div class="nou-empty">지난 주문이 없습니다.<br><small>No previous order.</small></div>';
+    else {
+      let when = '';
+      try { when = new Date(_nouOrderTime(last)).toLocaleDateString('ko-KR', { month: 'numeric', day: 'numeric', weekday: 'short' }); } catch (_) {}
+      h += '<div class="nou-lasthead"><div><b>지난 주문 / Last order</b> · ' + esc(when) + (last.orderNo ? '<br><small>' + esc(last.orderNo) + '</small>' : '') + '</div>' +
+        '<button type="button" onclick="nouAllLast()">🔁 전부 그대로 담기<small>Add all</small></button></div>';
+      const seen = {};
+      items.forEach(function (it) {
+        const u = NOU_UNITS.indexOf(it.unit) >= 0 ? it.unit : '박스';
+        const k = _nouKey(it.productId, it.notes) + '|' + u;
+        if (seen[k]) return; seen[k] = 1;
+        rows.push({ pid: it.productId, notes: normalizeFavNotes(it.notes || ''), unit: _nouRowUnit(it.productId, it.notes, u) });
+        h += _nouRowHtml(rows.length - 1, { extra: '지난번 / last ' + (parseFloat(it.quantity) || 0) + ' ' + NOU_UNIT_SHORT[u] });
+      });
+    }
+  } else if (st.tab === 'search') {
+    const res = _nouSearch();
+    const favIds = getFavoriteProductIds(cust);
+    const idle = !st.q && !st.cat;
+    if (idle) h += '<div class="nou-hint">검색어를 넣거나 분류를 고르세요. 아래는 많이 나가는 품목입니다.<br>Type to search or pick a category.</div>';
+    if (!res.length) h += '<div class="nou-empty">찾는 품목이 없습니다. 다른 말로 찾아 보세요.<br><small>No items found.</small></div>';
+    res.slice(0, idle ? 15 : 50).forEach(function (x) {
+      const hh = st.hist[x.p.id];
+      const notes = (hh && hh.notes[0]) || '';
+      rows.push({ pid: x.p.id, notes: notes, unit: _nouRowUnit(x.p.id, notes, _nouDefaultUnit(x.p, hh)) });
+      h += _nouRowHtml(rows.length - 1, { star: favIds.indexOf(x.p.id) >= 0, extra: [x.why, hh ? '전에 ' + hh.count + '번 주문' : ''].filter(Boolean).join(' · ') });
+    });
+  } else {   // cart
+    if (!CART.length) h = '<div class="nou-empty">🛒 담긴 품목이 없습니다.<br>⭐ 즐겨찾기나 🔁 지난 주문에서 ＋ 를 눌러 담으세요.<br><small>Cart is empty. Tap + on Favourites or Last order.</small></div>';
+    else h = '<div class="nou-hint" style="display:flex; align-items:center; gap:8px;"><span style="flex:1;">수량·단위·메모를 고치거나 ✕ 로 뺄 수 있습니다<br>Change qty, unit, note — or ✕ to remove</span><button type="button" class="nou-clear" onclick="nouClearCart()">모두 비우기<small>Clear</small></button></div>';
+    CART.forEach(function (it, ci) {
+      if (!it) return;
+      rows.push({ ci: ci, pid: it.productId, notes: it.notes || '', unit: NOU_UNITS.indexOf(it.unit) >= 0 ? it.unit : '박스' });
+      h += _nouRowHtml(rows.length - 1, null);
+    });
+  }
+  list.innerHTML = h;
+  _nouRenderCounts();
+}
+function _nouStyle() {
+  if (document.getElementById('nou-style')) return;
+  const s = document.createElement('style');
+  s.id = 'nou-style';
+  s.textContent = [
+    '#app.nou-on ~ #atm-refresh-btn, body.nou-on #atm-refresh-btn { right:auto !important; left:12px; width:42px; height:42px; opacity:0.8; }',
+    '.nou-head { position:sticky; top:52px; z-index:60; background:var(--bg, #F7F3EE); padding:6px 0 4px; }',
+    '.nou-top { display:flex; align-items:center; gap:8px; padding:0 2px 6px; }',
+    '.nou-top .nm { flex:1; min-width:0; font-weight:800; font-size:16px; color:var(--brand-dark); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }',
+    '.nou-top .nm small { display:block; font-weight:400; font-size:11px; color:var(--muted); }',
+    '.nou-cartbtn { position:relative; border:2px solid var(--brand-dark); background:#fff; border-radius:10px; padding:6px 12px; font-size:20px; line-height:1; cursor:pointer; }',
+    '.nou-cartbtn.on { background:#FFF3C4; }',
+    '.nou-badge { position:absolute; top:-8px; right:-8px; min-width:22px; height:22px; padding:0 5px; border-radius:11px; background:#C62828; color:#fff; font-size:13px; font-weight:800; line-height:22px; text-align:center; box-sizing:border-box; }',
+    '.nou-badge.zero { background:#9E9E9E; }',
+    '.nou-tabs { display:flex; gap:4px; }',
+    '.nou-tabs button { flex:1; min-width:0; border:1px solid var(--line); background:#fff; border-radius:8px; padding:7px 2px 6px; font-size:13px; font-weight:700; color:var(--ink); cursor:pointer; line-height:1.25; }',
+    '.nou-tabs button small { display:block; font-weight:400; font-size:10px; color:var(--muted); }',
+    '.nou-tabs button.on { background:var(--brand-dark); color:#fff; border-color:var(--brand-dark); }',
+    '.nou-tabs button.on small { color:#F3E3D3; }',
+    '.nou-search { margin-top:6px; }',
+    '.nou-search input { width:100%; box-sizing:border-box; padding:10px 12px; font-size:16px; border:2px solid var(--brand); border-radius:8px; }',
+    '.nou-cats { display:flex; gap:4px; overflow-x:auto; padding:6px 0 2px; -webkit-overflow-scrolling:touch; }',
+    '.nou-cat { flex:0 0 auto; border:1px solid var(--line); background:#fff; border-radius:16px; padding:5px 11px; font-size:13px; font-weight:600; cursor:pointer; white-space:nowrap; }',
+    '.nou-cat small { font-weight:400; font-size:10px; color:var(--muted); margin-left:4px; }',
+    '.nou-cat.on { background:#F0B400; border-color:#C99700; }',
+    '.nou-cat.on small { color:#3A1D1D; }',
+    '.nou-carthead { margin-top:6px; }',
+    '.nou-carthead label { display:block; font-size:12px; font-weight:700; color:var(--muted); margin-bottom:2px; }',
+    '.nou-carthead textarea { width:100%; box-sizing:border-box; height:44px; font-size:14px; padding:6px 8px; border:1px solid var(--line); border-radius:6px; }',
+    '.nou-row { background:#fff; border:1px solid var(--line); border-radius:8px; padding:8px 10px; margin-top:6px; }',
+    '.nou-row.in { background:#EAF6EA; border-color:#2E7D32; }',
+    '.nou-l1 { display:flex; align-items:flex-start; gap:6px; }',
+    '.nou-nm { flex:1; min-width:0; font-weight:700; font-size:15px; color:var(--ink); line-height:1.3; word-break:break-word; }',
+    '.nou-nm small { font-weight:400; font-size:11px; color:var(--muted); }',
+    '.nou-sub { font-size:12px; color:var(--muted); margin-top:2px; }',
+    '.nou-memo-tag { color:var(--brand-dark); font-weight:700; background:#FFF5D6; padding:1px 6px; border-radius:8px; }',
+    '.nou-l2 { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:6px; }',
+    '.nou-usegs { display:flex; gap:3px; flex-wrap:wrap; }',
+    '.nou-useg { border:1px solid var(--line); background:#F5F2ED; color:var(--muted); border-radius:6px; padding:6px 7px; font-size:11px; font-weight:700; cursor:pointer; white-space:nowrap; }',
+    '.nou-useg.on { background:var(--brand-dark); color:#fff; border-color:var(--brand-dark); }',
+    '.nou-step { display:flex; align-items:center; flex:0 0 auto; }',
+    '.nou-step button { width:40px; height:40px; border:none; background:var(--brand-dark); color:#fff; font-size:22px; font-weight:700; border-radius:8px; cursor:pointer; line-height:1; }',
+    '.nou-step input { width:54px; height:40px; box-sizing:border-box; margin:0 3px; text-align:center; font-size:17px; font-weight:800; border:1px solid var(--line); border-radius:6px; padding:0 2px; -moz-appearance:textfield; }',
+    '.nou-step input::-webkit-outer-spin-button, .nou-step input::-webkit-inner-spin-button { -webkit-appearance:none; margin:0; }',
+    '.nou-star { border:none; background:none; font-size:24px; line-height:1; color:#BBB; cursor:pointer; padding:0 2px; }',
+    '.nou-star.on { color:#F0B400; }',
+    '.nou-x { border:none; background:none; color:#AAA; font-size:14px; cursor:pointer; padding:2px 4px; }',
+    '.nou-del { border:1px solid #C62828; background:#fff; color:#C62828; border-radius:6px; font-size:12px; font-weight:700; padding:4px 8px; cursor:pointer; white-space:nowrap; }',
+    '.nou-memo { margin-top:6px; font-size:13px; }',
+    '.nou-memo input { width:calc(100% - 26px); box-sizing:border-box; padding:7px 8px; font-size:14px; border:1px solid var(--line); border-radius:6px; }',
+    '.nou-chips { margin-top:4px; display:flex; gap:4px; flex-wrap:wrap; }',
+    '.nou-chip { border:1px dashed #C99700; background:#FFFCF3; color:#5C3A00; border-radius:12px; font-size:12px; padding:3px 9px; cursor:pointer; }',
+    '.nou-hint { font-size:12px; color:var(--muted); padding:8px 4px 0; line-height:1.4; }',
+    '.nou-empty { text-align:center; color:var(--muted); font-size:14px; padding:28px 10px; line-height:1.6; }',
+    '.nou-lasthead { display:flex; align-items:center; gap:8px; background:#FFFCF3; border:1px solid #F0D89A; border-radius:8px; padding:8px 10px; margin-top:6px; font-size:13px; }',
+    '.nou-lasthead > div { flex:1; }',
+    '.nou-lasthead button, .nou-clear { border:none; background:#F0B400; color:#3A1D1D; font-weight:800; font-size:13px; border-radius:8px; padding:8px 10px; cursor:pointer; line-height:1.2; }',
+    '.nou-lasthead button small, .nou-clear small { display:block; font-weight:400; font-size:10px; }',
+    '.nou-clear { background:#fff; border:1px solid #C62828; color:#C62828; }',
+    '.nou-foot { margin:18px 0 6px; padding-left:60px; text-align:right; font-size:12px; color:var(--muted); line-height:2.2; }',
+    '.nou-foot a { display:block; color:var(--muted); text-decoration:underline; }',
+    '.nou-restore { background:#E3F2FD; border-left:4px solid #1976D2; border-radius:4px; padding:7px 10px; margin-top:6px; font-size:12px; display:flex; align-items:center; gap:8px; }',
+    '.nou-restore button { border:1px solid #1976D2; background:#fff; color:#1976D2; border-radius:4px; padding:4px 10px; font-size:12px; cursor:pointer; }'
+  ].join('\n');
+  document.head.appendChild(s);
+}
+function viewOrderNew(cust) {
+  const custId = cust.id;
+  const app = document.getElementById('app');
+  app.classList?.add?.('narrow');
+  _nouStyle();
+  try { document.body.classList.add('nou-on'); } catch (_) {}   // 새로고침 단추를 왼쪽으로 (＋ 단추를 가리지 않게)
+  // 장바구니 = 기존과 같이 저장해 둔 것(24시간·이 기기)에서 되살림 → 뒤로 가기·새로고침에도 유지
+  CART = [];
+  const restored = loadCartDraft(custId);
+  if (restored && Array.isArray(restored.cart) && restored.cart.length) {
+    CART = restored.cart.filter(function (it) { return it && it.productId && _nouQty(it.quantity) > 0; });   // 수량 없는 줄은 버림
+  }
+  _nouMergeDup();
+  const stale = document.getElementById('cartEditModal'); if (stale) stale.remove();
+  window._editCartIdx = null; window._expandedCartIdx = null;
+  let st = window._nou;
+  if (!st || st.custId !== custId) st = window._nou = { custId: custId, tab: 'fav', q: '', cat: '', units: {}, restoreSeen: 0 };
+  if (st.tab === 'cart' && !CART.length) st.tab = 'fav';
+  const built = _nouBuildHistory(custId);
+  st.hist = built.hist; st.last = built.last; st.pop = built.pop;
+  const esc = escapeHtmlSimple;
+  const todayStr = todayLocalISO();
+  const todayDisplay = new Date().toLocaleDateString('ko-KR', { month: 'long', day: 'numeric', weekday: 'short' });
+  const notesVal = (restored && restored.deliveryNotes) ? esc(String(restored.deliveryNotes)) : '';
+  let restoreHtml = '';
+  if (CART.length && restored && restored.savedAt && (Date.now() - restored.savedAt) > 10 * 60000 && st.restoreSeen !== restored.savedAt) {
+    const mins = Math.floor((Date.now() - restored.savedAt) / 60000);
+    restoreHtml = '<div class="nou-restore" id="nouRestore"><span style="flex:1;">🔄 <b>' + (mins < 60 ? mins + '분 전' : Math.floor(mins / 60) + '시간 전') + '</b>에 담아 둔 ' + CART.length + '개 품목이 장바구니에 있습니다<br>Saved cart restored</span>' +
+      '<button type="button" onclick="window._nou.restoreSeen=' + restored.savedAt + '; document.getElementById(\'nouRestore\').remove();">확인 / OK</button></div>';
+  }
+  app.innerHTML =
+    '<input type="hidden" id="orderDate" value="' + todayStr + '"><input type="hidden" id="deliveryDate" value="">' +
+    '<div class="nou-head">' +
+      '<div class="nou-top"><div class="nm">' + esc(cust.name) + '<small>' + esc(todayDisplay) + '</small></div>' +
+        '<button type="button" class="nou-cartbtn" id="nouTab_cart" onclick="nouTab(\'cart\')" aria-label="cart">🛒<span class="nou-badge zero" id="nouBadge">0</span></button></div>' +
+      '<div class="nou-tabs">' +
+        '<button type="button" id="nouTab_fav" onclick="nouTab(\'fav\')">⭐ 즐겨찾기<small>Favourites</small></button>' +
+        '<button type="button" id="nouTab_last" onclick="nouTab(\'last\')">🔁 지난 주문<small>Last order</small></button>' +
+        '<button type="button" id="nouTab_search" onclick="nouTab(\'search\')">🔍 전체 품목<small>All items</small></button>' +
+        '<button type="button" onclick="nouTab(\'orders\')">📋 내역<small>Orders</small></button>' +
+      '</div>' +
+      '<div class="nou-search" id="nouSearchBox" style="display:none;">' +
+        '<input id="nouQ" type="search" autocomplete="off" placeholder="🔍 품목 검색 / Search (예: 삼겹살, LA갈비, brisket)" value="' + esc(st.q || '') + '" oninput="window._nou.q=this.value; _nouRenderAll();">' +
+        '<div class="nou-cats" id="nouCats"></div></div>' +
+      '<div class="nou-carthead" id="nouCartHead" style="display:none;">' +
+        '<label>요청 사항 / Special Requests</label>' +
+        '<textarea id="deliveryNotes" placeholder="예: 오전 10시 이전 / Before 10am" oninput="saveCartDraft(\'' + custId + '\')">' + notesVal + '</textarea></div>' +
+    '</div>' +
+    restoreHtml +
+    '<div id="nouList"></div>' +
+    '<div class="nou-foot"><a href="javascript:nouSwitch(true)">↩ 예전 화면으로 / Old screen</a><a href="javascript:switchCustomerAccount()">🔄 다른 코드 사용 / Switch code</a></div>' +
+    '<div class="summary-bar"><div class="info" id="nouInfo"></div><button type="button" id="nouBottomBtn" onclick="nouBottom()"></button></div>';
+  _nouRenderAll();
+}
+
 function viewOrder(params) {
   const custId = params.get('c');
   const cust = DB.customers.find(c => c.id === custId);
@@ -8191,6 +8751,9 @@ function viewOrder(params) {
     return;
   }
 
+  // ⭐ (2026-12-03 #414) BMK · 거래처 본인 접속일 때만 새 주문 화면 (사무실 대리 입력은 아래 기존 화면 그대로)
+  if (_nouEnabled(custId)) { viewOrderNew(cust); return; }
+
   // ⭐ (2026-07-27) 진입 시 CART 초기화 → 저장된 draft 있으면 복원
   CART = [];
   const _restored = loadCartDraft(custId);
@@ -8213,6 +8776,7 @@ function viewOrder(params) {
     <h2 class="page-title">🛒 ${cust.name}
       <span style="font-size:12px; font-weight:400; color:var(--muted); margin-left:10px;">${todayDisplay}</span>
       ${CUSTOMER_MODE ? `<a href="javascript:switchCustomerAccount()" style="font-size:11px; font-weight:400; color:var(--muted); margin-left:12px; text-decoration:underline;">🔄 다른 코드 사용</a>` : ''}
+      ${_nouEligible(custId) ? `<a href="javascript:nouSwitch(false)" style="font-size:12px; font-weight:700; color:#fff; background:#2E7D32; margin-left:12px; padding:3px 10px; border-radius:6px; text-decoration:none; white-space:nowrap;">✨ 새 화면으로 / New screen</a>` : ''}
     </h2>
 
     <input type="hidden" id="orderDate" value="${todayStr}">
