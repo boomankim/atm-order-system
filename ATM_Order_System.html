@@ -2361,8 +2361,8 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 410;
-const APP_VERSION_DATE = '30/11';
+const APP_VERSION = 412;
+const APP_VERSION_DATE = '03/12';
 function _appVerBadge() {
   let latest = 0;
   try { latest = +((DB && DB.settings && DB.settings.appLatestVersion) || 0); } catch(_){}
@@ -20205,6 +20205,57 @@ function matchWorkedMeatToRaw(workedProduct, notes) {
   return { auto: best.score >= 90, candidate: best.product, score: best.score, stock: best.stock };
 }
 
+// ⭐ (2026-12-03 #412) 작업육 원료 1·2·3순위 표 (DB.workedMeatRaw)
+//   DB.workedMeatRaw[작업육pid] = { raw: [1순위pid, 2순위pid, 3순위pid] } 또는 { none: true } (차감 안 함)
+//   규칙: 1순위에 재고 충분 → 1순위 · 아니면 2순위 · 아니면 3순위 · 셋 다 모자라면 1순위에서 빼고 마이너스
+//   표에 없는 작업육은 예전 방식(학습 매핑 → 이름 자동 매칭 → 매칭 실패 리스트) 그대로.
+function _wmRawEntry(workedPid) {
+  const t = (DB.workedMeatRaw || {})[workedPid];
+  if (!t) return null;
+  if (t.none) return { none: true };
+  let raw = t.raw;
+  if (raw && !Array.isArray(raw)) raw = Object.keys(raw).sort().map(function(k){ return raw[k]; });
+  raw = (raw || []).filter(function(id){
+    const rp = DB.products.find(function(x){ return x && x.id === id; });
+    return rp && INVENTORY_CATEGORIES.includes(rp.cut);
+  });
+  if (!raw.length) return null;
+  return { raw: raw };
+}
+// 이 라인이 원료 rp 에서 빼는 박스 수 (박스 + 팩 환산 + kg 환산)
+function _wmLineBoxFor(it, rp) {
+  let kg = 0, pack = 0, box = 0;
+  if (it.unit === '작업중량') kg = +(it.actualWeightKg != null ? it.actualWeightKg : it.quantity) || 0;
+  else if (it.unit === '팩') pack = +(it.quantity) || 0;
+  else box = +(it.quantity) || 0;
+  return box + inventoryPackToBox(pack, rp.cut) + inventoryBoxConvert(kg, rp.cut, rp.id);
+}
+// 작업육 라인 → 원료 결정. pending = { pid: 이번 처리에서 이미 배정한 박스 } (같은 주문 안 여러 줄 대비)
+//   반환: { pid, rank, short } · { none:true } · { fail:true }
+function resolveWorkedMeatRaw(p, it, pending) {
+  const e = _wmRawEntry(p.id);
+  if (e && e.none) return { none: true };
+  if (!e) {
+    const m = matchWorkedMeatToRaw(p, it.notes);
+    if (m.auto && m.candidate) return { pid: m.candidate.id, rank: 0 };
+    return { fail: true };
+  }
+  pending = pending || {};
+  for (let i = 0; i < e.raw.length; i++) {
+    const rp = DB.products.find(function(x){ return x && x.id === e.raw[i]; });
+    const need = _wmLineBoxFor(it, rp);
+    const st = (((DB.inventory || {}).byProduct || {})[rp.id] || {}).stock || 0;
+    const avail = st - (pending[rp.id] || 0);
+    if (need > 0 ? avail >= need - 1e-9 : avail > 0) {
+      pending[rp.id] = (pending[rp.id] || 0) + need;
+      return { pid: rp.id, rank: i + 1 };
+    }
+  }
+  const rp1 = DB.products.find(function(x){ return x && x.id === e.raw[0]; });
+  pending[rp1.id] = (pending[rp1.id] || 0) + _wmLineBoxFor(it, rp1);
+  return { pid: rp1.id, rank: 1, short: true };
+}
+
 // 학습 저장
 function learnWorkedMeatMapping(workedPid, rawPid) {
   if (!workedPid || !rawPid) return;
@@ -20329,6 +20380,7 @@ function inventoryFmt(n) {
 function inventoryComputeTodaysOutgoing() {
   const today = todayLocalISO();
   const out = {};
+  const _wmPending = {};   // (#412) 아직 차감 안 된 주문의 원료 순위 판단용
   DB.orders.forEach(o => {
     if (o.status !== 'delivered') return;
     // ⭐ (2026-08-22 fix) UTC → 로컬 날짜 변환 필수. slice(0,10) 은 UTC 를 그대로 자름 →
@@ -20347,15 +20399,22 @@ function inventoryComputeTodaysOutgoing() {
       if (!p) return;
       let targetPid = it.productId;
       let mappedFromWorked = false;
-      // 작업육 자동 매칭 시도
+      // 작업육 → 원료 (#412: 이미 차감된 주문은 실제로 뺀 원료 · 아니면 1·2·3순위 표)
       if (p.cut === '작업육') {
-        const m = matchWorkedMeatToRaw(p, it.notes);
-        if (m.auto && m.candidate) {
-          targetPid = m.candidate.id;
+        const _done = (DB.inventory && DB.inventory.deductedOrders || {})[o.id]
+          ? (((DB.inventory.workedMeatDeductions || {})[o.id] || []).find(d => d && d.itemIdx === idx && d.rawPid)) : null;
+        if (_done) {
+          targetPid = _done.rawPid;
           mappedFromWorked = true;
         } else {
-          // 매칭 실패 → out 에 담지 않음 (실패 리스트로만 표시)
-          return;
+          const r = resolveWorkedMeatRaw(p, it, _wmPending);
+          if (r.pid) {
+            targetPid = r.pid;
+            mappedFromWorked = true;
+          } else {
+            // 차감 안 함 · 매칭 실패 → out 에 담지 않음
+            return;
+          }
         }
       }
       if (!out[targetPid]) out[targetPid] = { boxQty: 0, packQty: 0, kgQty: 0, perOrder: [] };
@@ -20397,6 +20456,7 @@ function inventoryComputeUnmatchedWorkedMeat() {
       if (!it.productId) return;
       const p = DB.products.find(x => x.id === it.productId);
       if (!p || p.cut !== '작업육') return;
+      if (_wmRawEntry(p.id)) return; // (#412) 원료 표에 있음 (차감 안 함 포함) → 실패 아님
       const m = matchWorkedMeatToRaw(p, it.notes);
       if (m.auto && m.candidate) return; // 자동 매칭 성공은 스킵
       // 이미 수동 처리된 라인 스킵
@@ -20688,8 +20748,13 @@ function viewInventory(params) {
     </div>
 
     <div class="card">
-      <h3>📋 월 실사 (전재고 일괄 입력) <span style="font-weight:400; font-size:12px; color:var(--muted); margin-left:8px;">— 빈 칸은 변경 없음, 값 입력한 행만 적용</span></h3>
-      <div style="font-size:12px; color:var(--muted); margin-bottom:10px;">실사일 입력값 = 오늘의 전재고로 적용. 그날 입고·출고는 그 위에 가산되어 현재고에 반영됩니다.</div>
+      <h3>📋 월 실사 (현재고 일괄 입력) <span style="font-weight:400; font-size:12px; color:var(--muted); margin-left:8px;">— 입력한 품목 = 실사값 · 입력 안 한 품목 = 0</span></h3>
+      <div style="font-size:12px; color:var(--muted); margin-bottom:10px; line-height:1.7;">
+        그날 입고·출고·<b>배송완료까지 끝난 뒤</b> 세어서 입력하세요. 적용하는 순간 <b>실사값 = 현재고</b> (오늘 입고·출고는 0으로).<br>
+        <b>입력 안 한 품목은 재고 0</b>이 됩니다. 같은 날 나눠서 적용하면, 그날 이미 실사한 품목은 그대로 둡니다.<br>
+        적용 뒤의 입고·출고·반품·배송완료는 실사값에서 +/− 됩니다. 소수점 한 자리까지 입력 가능 · 입력 중인 숫자는 이 PC에 임시 저장됩니다.
+      </div>
+      <div id="invStocktakeUndoBar"></div>
       <div style="margin-bottom:10px; display:flex; gap:8px; flex-wrap:wrap;">
         <button class="btn" id="invStocktakeToggleBtn" onclick="inventoryToggleStocktake()">📋 품목 리스트 펼치기</button>
         <button class="btn warn" id="invStocktakeApplyBtn" onclick="inventoryApplyStocktakeBulk()" style="display:none;">✅ 일괄 실사 적용</button>
@@ -21022,22 +21087,42 @@ window.inventoryUndoReturnProcessed = function(orderId, itemIdx) {
 // ⭐ (2026-07-29) 월 실사용 인쇄 시트 — 카테고리별 페이지, 시스템 재고 미표시
 //   컬럼: 품목 | 브랜드 | 실사 수량 (아주 넓음) | 합계 (넓음)
 //   실사 수량은 여러 저장고/위치별로 나눠 적을 수 있게 매우 넉넉하게. 합계는 최종 합.
+// ⭐ (2026-12-03 밤작업#411) 실사 품목 목록 · 순서 하나로 통일
+//   인쇄 폼 · 화면 입력 리스트 · 실사 오차 리스트 모두 이 순서 (카테고리 순서 → 가나다 · 공백 정리)
+//   비활성 품목은 세 곳 모두에서 뺀다 (실사 적용 때 재고는 0)
+function _invStkProductsByCat() {
+  const byCat = {};
+  INVENTORY_CATEGORIES.forEach(function(c) { byCat[c] = []; });
+  (DB.products || []).forEach(function(p) {
+    if (!p || p.active === false) return;
+    if (INVENTORY_CATEGORIES.indexOf(p.cut) < 0) return;
+    byCat[p.cut].push(p);
+  });
+  INVENTORY_CATEGORIES.forEach(function(c) { _sortProductsKo(byCat[c]); });
+  return byCat;
+}
+window._invStkProductsByCat = _invStkProductsByCat;
+function _invStkView(entry) {   // 오차 리스트 표시용 · 같은 순서로 정렬한 사본 (저장된 기록은 안 바꿈)
+  if (!entry || !Array.isArray(entry.items)) return entry;
+  const byCat = _invStkProductsByCat(), rank = {};
+  let r = 0;
+  INVENTORY_CATEGORIES.forEach(function(c) { byCat[c].forEach(function(p) { rank[p.id] = r++; }); });
+  const ci = function(it) { const i = INVENTORY_CATEGORIES.indexOf(it.cut); return i < 0 ? 999 : i; };
+  const items = entry.items.filter(Boolean).slice().sort(function(a, b) {
+    return (ci(a) - ci(b)) || ((rank[a.pid] == null ? 1e6 : rank[a.pid]) - (rank[b.pid] == null ? 1e6 : rank[b.pid]))
+      || String(a.name || '').replace(/\s+/g, ' ').trim().localeCompare(String(b.name || '').replace(/\s+/g, ' ').trim(), 'ko-KR', { sensitivity: 'base' });
+  });
+  return Object.assign({}, entry, { items: items });
+}
+window._invStkView = _invStkView;
+
 window.printStocktakeSheet = function() {
   const dateISO = todayLocalISO();
   const dateDMY = formatDateDMY(dateISO);
   const company = (DB.company && DB.company.name) || 'ALL THAT MEAT WHOLESALE PTY LTD';
   const cats = INVENTORY_CATEGORIES;   // 카테고리 순서는 시스템 분류 순서 유지
   // 카테고리별 활성 품목 (품목은 아래에서 가나다 정렬 — 밤작업#375)
-  const byCat = {};
-  cats.forEach(c => { byCat[c] = []; });
-  DB.products.forEach(p => {
-    if (!p || p.active === false) return;
-    if (!cats.includes(p.cut)) return;
-    byCat[p.cut].push(p);
-  });
-  // ⭐ (2026-10-01 밤작업#375) 인쇄도 화면과 동일하게 가나다 정렬
-  //   (기존 주석 '시스템 등록 순서 유지' 는 폐기 — 실사 시 종이·화면 대조가 안 됨)
-  cats.forEach(c => { _sortProductsKo(byCat[c]); });
+  const byCat = _invStkProductsByCat();   // (#411) 화면·오차 리스트와 같은 목록·순서
   const activeCats = cats.filter(c => byCat[c].length > 0);
   const totalPages = activeCats.length;
   function esc(s) {
@@ -21169,7 +21254,8 @@ window.inventoryToggleStocktake = function() {
 function inventoryRenderStocktake() {
   const wrap = document.getElementById('invStocktakeWrap');
   if (!wrap) return;
-  const sum = inventoryComputeCategorySummary() || {};
+  const _stkByCat = _invStkProductsByCat();
+  const _draft = _invStkDraftGet();
   wrap.innerHTML = `
     <table class="t">
       <thead>
@@ -21177,21 +21263,16 @@ function inventoryRenderStocktake() {
           <th>카테고리</th>
           <th>품목명</th>
           <th class="num">단위</th>
-          <th class="num">현재 전재고</th>
-          <th class="num">실사값 입력 (음수 가능)</th>
+          <th class="num">현재고</th>
+          <th class="num">실사값 입력</th>
         </tr>
       </thead>
       <tbody>
         ${INVENTORY_CATEGORIES.map(cat => {
-          const s = sum[cat] || { products: [] };
           const unit = inventoryUnitLabel(cat);
-          let products = Array.isArray(s.products) ? s.products.filter(x => x && x.p) : [];
-          // ⭐ (2026-09-01 밤작업#322) 카테고리 내 · 품목명 가나다/알파벳 순 정렬
-          products = products.slice().sort((a, b) => {
-            const na = (a.p && a.p.name || '').toString();
-            const nb = (b.p && b.p.name || '').toString();
-            return na.localeCompare(nb, ['ko', 'en'], { sensitivity: 'base', numeric: true });
-          });
+          // ⭐ (2026-12-03 밤작업#411) 인쇄 폼과 같은 목록·순서 · 비활성 제외
+          const _bp = (DB.inventory && DB.inventory.byProduct) || {};
+          let products = (_stkByCat[cat] || []).map(p => ({ p: p, e: _bp[p.id] || null }));
           if (products.length === 0) {
             return `<tr style="background:#FAF0E8;"><td><b>${cat}</b></td><td colspan="4" style="color:var(--muted); font-size:11px;">등록 품목 없음</td></tr>`;
           }
@@ -21200,15 +21281,65 @@ function inventoryRenderStocktake() {
               ${idx === 0 ? `<td rowspan="${products.length}" style="background:#FAF0E8; vertical-align:top;"><b>${cat}</b><br><span style="font-size:10px; color:var(--muted);">${products.length}품목 · ${unit}</span></td>` : ''}
               <td>${p.name || '(이름 없음)'}</td>
               <td class="num" style="color:var(--muted); font-size:11px;">${unit}</td>
-              <td class="num">${inventoryFmt((e && e.prev) || 0)}</td>
-              <td class="num"><input type="number" step="1" data-pid="${p.id}" data-unit="${unit}" class="invStockInput" placeholder="—" onkeydown="inventoryStockInputKey(event, this)" style="width:120px; text-align:right; padding:4px 8px; border:1px solid var(--line); border-radius:4px;"></td>
+              <td class="num">${inventoryFmt((e && e.stock) || 0)}</td>
+              <td class="num"><input type="number" step="0.1" data-pid="${p.id}" data-unit="${unit}" class="invStockInput" placeholder="—" value="${_draft[p.id] != null ? _draft[p.id] : ''}" oninput="_invStkDraftSave(this)" onkeydown="inventoryStockInputKey(event, this)" style="width:120px; text-align:right; padding:4px 8px; border:1px solid var(--line); border-radius:4px;"></td>
             </tr>
           `).join('');
         }).join('')}
       </tbody>
     </table>
   `;
+  try { _invStkRenderUndoBar(); } catch(_){}
 }
+
+// ⭐ (2026-12-03 밤작업#411) 실사 입력 임시 저장 (이 PC · 오늘 날짜) — 창을 닫거나 새로고침해도 남음
+function _invStkDraftKey() { return 'atm_stk_draft_' + todayLocalISO(); }
+function _invStkDraftGet() { try { return JSON.parse(localStorage.getItem(_invStkDraftKey()) || '{}') || {}; } catch(_) { return {}; } }
+window._invStkDraftSave = function(el) {
+  try {
+    const d = _invStkDraftGet(), v = String(el.value || '').trim();
+    if (v === '') delete d[el.dataset.pid]; else d[el.dataset.pid] = v;
+    localStorage.setItem(_invStkDraftKey(), JSON.stringify(d));
+  } catch(_){}
+};
+function _invStkDraftClear() { try { localStorage.removeItem(_invStkDraftKey()); } catch(_){} }
+
+// ⭐ (2026-12-03 밤작업#411) [실사 되돌리기] 막대 — 오늘 적용한 실사가 있을 때만
+function _invStkRenderUndoBar() {
+  const bar = document.getElementById('invStocktakeUndoBar');
+  if (!bar) return;
+  const u = DB.inventory && DB.inventory.stocktakeUndo;
+  if (!u || u.date !== todayLocalISO()) { bar.innerHTML = ''; return; }
+  bar.innerHTML = '<div style="background:#FFF4E5; border:1px solid #F0C27A; border-radius:6px; padding:8px 10px; margin-bottom:10px; font-size:12px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">'
+    + '<span>오늘 ' + (u.applyCount || 1) + '번 실사 적용함 · 잘못 적용했다면 오늘 안에 되돌릴 수 있습니다 (보스 비밀번호).</span>'
+    + '<button class="btn sm danger" onclick="inventoryUndoStocktake()">↩ 오늘 실사 되돌리기</button></div>';
+}
+window._invStkRenderUndoBar = _invStkRenderUndoBar;
+
+window.inventoryUndoStocktake = async function() {
+  const u = DB.inventory && DB.inventory.stocktakeUndo;
+  const today = todayLocalISO();
+  if (!u || u.date !== today) { alert('오늘 적용한 실사가 없어서 되돌릴 수 없습니다.'); return; }
+  try { if (!(await verifyBossPassword('오늘 실사 되돌리기'))) return; } catch(_) { return; }
+  const n = Object.keys(u.entries || {}).length;
+  if (!confirm('오늘 적용한 실사를 모두 되돌립니다.\n\n' + n + '개 품목의 재고를 실사 적용 전으로 돌리고,\n오늘 실사 오차 기록도 지웁니다.\n\n(실사 뒤에 등록한 입고·출고·배송완료가 있으면 그 품목은 그만큼 다시 맞춰야 할 수 있습니다.)\n\n진행할까요?')) return;
+  if (!DB.inventory.byProduct) DB.inventory.byProduct = {};
+  Object.keys(u.entries || {}).forEach(function(pid) {
+    const v = u.entries[pid];
+    if (v && typeof v === 'object') DB.inventory.byProduct[pid] = JSON.parse(JSON.stringify(v));
+    else delete DB.inventory.byProduct[pid];
+  });
+  if (!DB.inventory.stocktakeHistory) DB.inventory.stocktakeHistory = {};
+  if (u.prevHistory) DB.inventory.stocktakeHistory[today] = JSON.parse(JSON.stringify(u.prevHistory));
+  else delete DB.inventory.stocktakeHistory[today];
+  delete DB.inventory.stocktakeUndo;
+  saveInventoryDB('실사 되돌리기');
+  try { auditLogAdd('↩ 월 실사 되돌리기 (' + today + ') · ' + n + '개 품목 실사 전 재고로'); } catch(_){}
+  showToast('↩ 오늘 실사를 되돌렸습니다');
+  try { inventoryCloseVarianceCard(); } catch(_){}
+  inventoryRenderSummary();
+  inventoryRenderStocktake();
+};
 
 // ⭐ (2026-08-13) 월 실사 입력칸 Enter → 아래 칸 이동 · 마지막이면 [일괄 적용] 버튼 포커스
 window.inventoryStockInputKey = function(e, el) {
@@ -21229,6 +21360,7 @@ window.inventoryStockInputKey = function(e, el) {
 
 window.inventoryClearStocktakeInputs = function() {
   document.querySelectorAll('.invStockInput').forEach(el => { el.value = ''; });
+  _invStkDraftClear();
 };
 
 // ⭐ (2026-09-02 밤작업#330) inventoryCleanupNegativeStock 함수 제거됨
@@ -21517,160 +21649,138 @@ window.boxKgExportCSV = function() {
 };
 
 window.inventoryApplyStocktakeBulk = function() {
+  // ⭐ (2026-12-03 밤작업#411) 새 실사 규칙 (사용자 결정 12/3)
+  //   · 실사는 그날 입출고·배송완료가 끝난 뒤 → 적용 순간 실사값 = 현재고 (오늘 입고·출고 0으로)
+  //   · 입력 안 한 품목 = 전재고·입고·출고·현재고 모두 0 (비활성 포함 · 작업육 제외)
+  //   · 같은 날 나눠서 적용하면 그날 이미 실사한 품목은 그대로 (#377 분할 실사 사고 방지)
+  //   · 적용 직전 재고 저장 → 오늘 안에 [실사 되돌리기]
   inventoryRolloverIfNeeded();
-  const inputs = document.querySelectorAll('.invStockInput');
-  const changes = [];
-  const emptyPids = [];   // ⭐ (2026-09-01 밤작업#321) 미입력 품목 · 0 처리 후보
-  inputs.forEach(el => {
-    const raw = el.value.trim();
-    if (raw === '') {
-      if (el.dataset.pid) emptyPids.push(el.dataset.pid);
-      return;
-    }
-    const v = parseInt(raw, 10);
-    if (isNaN(v)) return;
-    changes.push({ pid: el.dataset.pid, value: v });
-  });
-  if (changes.length === 0) {
-    alert('입력된 실사값이 없습니다.\n적용할 행에 박스 수를 입력하세요.');
-    return;
-  }
-  // ⭐ (2026-09-01 밤작업#321) "미입력 = 재고 없음" 정책 · 확인 팝업
-  //   현재고 이미 0인 것 제외 (변경 없으므로) · 0 아닌 것만 대상
-  const zeroChanges = [];
-  emptyPids.forEach(pid => {
-    const e = inventoryEnsureProduct(pid);
-    const currentPrev = +(e.prev || 0);
-    if (currentPrev !== 0) zeroChanges.push({ pid: pid, value: 0 });
-  });
-  // ⭐ (2026-10-01 밤작업#377) 미입력→0 안전장치 3중
-  //   사고: 10/1 실사를 11:21 · 11:29 두 번 나눠 적용 → 1차의 미입력→0 이
-  //         아직 안 센 154품목을 0으로 지우고, 2차가 그 0을 전재고로 읽어
-  //         오차 +2,975박스 허수 + 실재고 3,960박스 유실.
-  let autoZero = false;
-  const _todayISO0 = todayLocalISO();
-  const _alreadyToday = !!((DB.inventory && DB.inventory.stocktakeHistory || {})[_todayISO0]);
-  if (zeroChanges.length > 0 && _alreadyToday) {
-    // 방어 1 · 오늘 이미 실사를 적용했다면 미입력→0 을 아예 금지한다 (분할 실사 사고 봉쇄)
-    alert('🛡 오늘 이미 실사를 적용한 기록이 있습니다.\n\n'
-      + '미입력 품목 ' + zeroChanges.length + '개는 0으로 처리하지 않고\n'
-      + '기존 전재고를 그대로 유지합니다.\n\n'
-      + '(실사를 나눠서 여러 번 적용할 때 아직 세지 않은 품목의\n'
-      + ' 재고가 0으로 지워지는 사고를 막기 위한 조치입니다.)\n\n'
-      + '전체 품목을 한 번에 0 처리해야 한다면\n'
-      + '관리자 → 🔧 진단 에서 확인 후 진행하세요.');
-  } else if (zeroChanges.length > 0) {
-    // 방어 2 · 0 으로 지워질 재고를 금액이 큰 순서로 전부 보여준다
-    const _zList = zeroChanges.map(function(z){
-      const p = DB.products.find(function(x){ return x && x.id === z.pid; });
-      const e = inventoryEnsureProduct(z.pid);
-      return { name: p ? p.name : z.pid, prev: +(e.prev || 0) };
-    }).sort(function(a,b){ return b.prev - a.prev; });
-    const _zSum = _zList.reduce(function(s,z){ return s + z.prev; }, 0);
-    const _zShow = _zList.slice(0, 20).map(function(z){
-      return '  • ' + z.name + '  →  ' + z.prev.toFixed(1) + ' 이(가) 0 으로';
-    }).join('\n');
-    const _zMore = _zList.length > 20 ? '\n  ... 외 ' + (_zList.length - 20) + '건' : '';
-    const _ok1 = confirm(
-      '⚠️ 아래 ' + _zList.length + '개 품목의 재고를 0 으로 지웁니다.\n'
-      + '지워지는 재고 합계: ' + _zSum.toFixed(1) + ' box/pack\n\n'
-      + _zShow + _zMore + '\n\n'
-      + '실사표에 적지 않은 품목은 "재고 없음"이 아니라\n'
-      + '"아직 세지 않음"일 수 있습니다.\n'
-      + '부분 실사라면 반드시 [취소] 를 누르세요.\n\n'
-      + '계속하려면 [확인].'
-    );
-    if (_ok1) {
-      // 방어 3 · 타이핑 확인 (실수 클릭 차단)
-      const _typed = prompt('마지막 확인입니다.\n\n'
-        + _zList.length + '개 품목 · ' + _zSum.toFixed(1) + ' box/pack 을 0 으로 지우려면\n'
-        + '아래에 정확히  0처리  라고 입력하세요.\n\n'
-        + '(취소하려면 빈칸으로 두고 [확인])');
-      if (_typed && _typed.trim() === '0처리') {
-        autoZero = true;
-      } else {
-        alert('취소했습니다. 미입력 품목의 전재고는 그대로 유지됩니다.');
-      }
-    }
-  }
-  const allChanges = autoZero ? changes.concat(zeroChanges) : changes;
-  // 변경 미리보기
-  const preview = allChanges.slice(0, 8).map(ch => {
-    const p = DB.products.find(x => x.id === ch.pid);
-    const unit = p ? inventoryUnitLabel(p.cut) : '단위';
-    return `  • ${p ? p.name : ch.pid}: ${ch.value}${unit}`;
-  }).join('\n');
-  const more = allChanges.length > 8 ? `\n  ... 외 ${allChanges.length - 8}건` : '';
-  const summary = autoZero
-    ? '총 ' + allChanges.length + '개 (입력 ' + changes.length + '개 + 미입력→0 ' + zeroChanges.length + '개)'
-    : allChanges.length + '개 품목';
-  if (!confirm(`다음 ${summary}의 전재고를 실사값으로 적용합니다.\n오늘 입고·출고는 그 위에 그대로 가산됩니다.\n\n${preview}${more}\n\n진행할까요?`)) return;
-
-  // ⭐ (2026-08-13) 적용 직전 기존 전재고 스냅샷 → 오차 계산용
-  const historyItems = allChanges.map(ch => {
-    const p = DB.products.find(x => x.id === ch.pid);
-    const e = inventoryEnsureProduct(ch.pid);
-    const rawPrev = +(e.prev || 0);
-    const actualStock = +ch.value;
-    // ⭐ (2026-10-01 밤작업#378) 오차 계산 방어
-    //   전재고가 0인데 과거 일별 스냅샷엔 재고가 있으면 = 재고 기록이 중간에 지워진 상태.
-    //   그대로 두면 오차가 "실사값 − 0" 으로 부풀려지므로 스냅샷을 기준으로 계산하고 ⚠ 표시한다.
-    let prevStock = rawPrev, mismatch = false, snapDate = '', snapStock = 0;
-    if (Math.abs(rawPrev) < 0.01) {
-      const snap = _invLatestSnapshotStock(ch.pid, _todayISO0);
-      if (snap && Math.abs(snap.stock) > 0.01) {
-        prevStock = snap.stock; mismatch = true;
-        snapDate = snap.date; snapStock = snap.stock;
-      }
-    }
-    return {
-      pid: ch.pid,
-      name: p ? p.name : '(품목없음)',
-      cut: p ? p.cut : '',
-      unit: p ? inventoryUnitLabel(p.cut) : '단위',
-      prevStock: prevStock,
-      prevStockRaw: rawPrev,
-      mismatch: mismatch,
-      snapDate: snapDate,
-      snapStock: snapStock,
-      actualStock: actualStock,
-      variance: actualStock - prevStock,
-    };
-  });
-
-  // 재고 반영 (기존 로직)
-  allChanges.forEach(ch => {
-    const e = inventoryEnsureProduct(ch.pid);
-    e.prev = ch.value;
-    e.stock = ch.value + (e.receivedToday || 0) - (e.deductedToday || 0);
-  });
-
-  // ⭐ 오차 이력 저장
+  const today = todayLocalISO();
   if (!DB.inventory) DB.inventory = {};
+  if (!DB.inventory.byProduct) DB.inventory.byProduct = {};
+  const bp = DB.inventory.byProduct;
+  const changes = [];
+  const bad = [];
+  document.querySelectorAll('.invStockInput').forEach(el => {
+    const raw = String(el.value || '').trim();
+    if (raw === '') return;
+    const v = parseFloat(raw);
+    if (isNaN(v)) { bad.push(raw); return; }
+    changes.push({ pid: el.dataset.pid, value: Math.round(v * 10) / 10 });
+  });
+  if (changes.length === 0) { alert('입력된 실사값이 없습니다.\n센 품목에 박스(팩) 수를 입력하세요.'); return; }
+  const prodById = {};
+  (DB.products || []).forEach(p => { if (p) prodById[p.id] = p; });
+  const entered = {};
+  changes.forEach(c => { entered[c.pid] = 1; });
+  const todayEntry = (DB.inventory.stocktakeHistory || {})[today];
+  const countedToday = {};
+  ((todayEntry && todayEntry.items) || []).forEach(it => { if (it && !it.notEntered) countedToday[it.pid] = 1; });
+  // 0 이 될 품목: 실사 대상 카테고리의 모든 품목 (비활성 포함) 중 입력 안 했고 오늘 이미 센 것도 아닌 것
+  const zeroList = [];
+  let keptToday = 0;
+  (DB.products || []).forEach(p => {
+    if (!p || INVENTORY_CATEGORIES.indexOf(p.cut) < 0 || entered[p.id]) return;
+    if (countedToday[p.id]) { keptToday++; return; }
+    const e = bp[p.id];
+    if (!e) return;
+    const any = Math.abs(+e.stock || 0) > 0.001 || Math.abs(+e.prev || 0) > 0.001 || (+e.receivedToday || 0) || (+e.deductedToday || 0);
+    if (any) zeroList.push({ pid: p.id, stock: +(e.stock || 0) });
+  });
+  // 경고 1 · 오늘 배송완료 안 된 주문 (실사 뒤에 배송완료를 누르면 한 번 더 빠짐)
+  const undelivered = (DB.orders || []).filter(o => o && ['delivered', 'merged', 'cancelled'].indexOf(o.status) < 0
+    && String(o.deliveryDate || '').slice(0, 10) && String(o.deliveryDate || '').slice(0, 10) <= today
+    && String(o.createdAt || '').slice(0, 10) >= '2026-01-01').length;
+  // 경고 2 · 오타 의심 (현재고와 차이가 큼)
+  const sus = [];
+  changes.forEach(c => {
+    const cur = +((bp[c.pid] || {}).stock || 0), d = Math.abs(c.value - cur);
+    if (d >= 50 || (Math.abs(cur) >= 5 && d >= 10 && (c.value >= cur * 3 || c.value <= cur / 3))) {
+      sus.push('  • ' + ((prodById[c.pid] || {}).name || c.pid) + '  현재 ' + cur.toFixed(1) + ' → 입력 ' + c.value);
+    }
+  });
+  if (bad.length) { alert('숫자가 아닌 입력이 있습니다: ' + bad.slice(0, 5).join(', ') + '\n고친 뒤 다시 적용하세요.'); return; }
+  if (undelivered > 0 || sus.length) {
+    const w = (undelivered > 0 ? '🚚 배송완료가 아직 안 된 오늘(이전) 배송 주문이 ' + undelivered + '건 있습니다.\n'
+        + '   실사는 배송완료까지 끝낸 뒤 세는 것이 규칙입니다.\n'
+        + '   실사 뒤에 배송완료를 누르면 그 품목이 한 번 더 빠집니다.\n\n' : '')
+      + (sus.length ? '🔢 숫자 확인 (현재고와 차이가 큼 · 오타 아닌지):\n' + sus.slice(0, 15).join('\n') + (sus.length > 15 ? '\n  ... 외 ' + (sus.length - 15) + '건' : '') + '\n\n' : '')
+      + '그래도 계속할까요?';
+    if (!confirm('⚠️ 실사 적용 전 확인\n\n' + w)) return;
+  }
+  // 확인 (한 번)
+  const zByCat = {};
+  zeroList.forEach(z => { const c = (prodById[z.pid] || {}).cut || '기타'; zByCat[c] = zByCat[c] || { n: 0, sum: 0 }; zByCat[c].n++; zByCat[c].sum += z.stock; });
+  const zSum = zeroList.reduce((t, z) => t + z.stock, 0);
+  const zLines = INVENTORY_CATEGORIES.filter(c => zByCat[c]).map(c => '    ' + c + ' ' + zByCat[c].n + '개 (현재고 합 ' + zByCat[c].sum.toFixed(1) + ')').join('\n');
+  const zTop = zeroList.slice().sort((a, b) => b.stock - a.stock).slice(0, 8).map(z => '    · ' + ((prodById[z.pid] || {}).name || z.pid) + ' ' + z.stock.toFixed(1)).join('\n');
+  if (!confirm('📋 월 실사 적용 (' + today + ')\n\n'
+      + '✔ 입력한 품목 ' + changes.length + '개 → 현재고 = 실사값 (오늘 입고·출고는 0으로)\n'
+      + '✖ 입력 안 한 품목 ' + zeroList.length + '개 → 재고 0' + (zeroList.length ? ' (현재고 합 ' + zSum.toFixed(1) + ')\n' + zLines + (zTop ? '\n  재고 많은 품목:\n' + zTop : '') : '') + '\n'
+      + (keptToday ? '↺ 오늘 이미 실사한 품목 ' + keptToday + '개 → 그대로 둠\n' : '')
+      + '\n입력 안 한 품목이 "아직 세지 않은" 품목이라면 [취소] 하고 마저 입력하세요.\n'
+      + '적용 뒤 오늘 안에는 [실사 되돌리기] 가능합니다.\n\n진행할까요?')) return;
+
+  // 되돌리기용 저장 (오늘 처음 적용 때의 상태를 품목별로 보관 · 나눠서 적용해도 첫 상태 유지)
+  let undo = DB.inventory.stocktakeUndo;
+  if (!undo || undo.date !== today) undo = { date: today, at: new Date().toISOString(), entries: {}, prevHistory: todayEntry ? JSON.parse(JSON.stringify(todayEntry)) : null, applyCount: 0 };
+  if (!undo.entries) undo.entries = {};
+  changes.concat(zeroList).forEach(c => { if (!(c.pid in undo.entries)) undo.entries[c.pid] = bp[c.pid] ? JSON.parse(JSON.stringify(bp[c.pid])) : 0; });
+  undo.applyCount = (undo.applyCount || 0) + 1;
+  DB.inventory.stocktakeUndo = undo;
+
+  // 오차 기록 (실사 전 재고 = 적용 직전 현재고)
+  function histItem(pid, actual, notEntered) {
+    const p = prodById[pid], e = bp[pid] || {};
+    const rawPrev = +(e.stock || 0);
+    let prevStock = rawPrev, mismatch = false, snapDate = '', snapStock = 0;
+    if (!notEntered && Math.abs(rawPrev) < 0.01) {   // (#378) 재고 기록이 비어 있으면 최근 일별 기록 기준
+      const snap = _invLatestSnapshotStock(pid, today);
+      if (snap && Math.abs(snap.stock) > 0.01) { prevStock = snap.stock; mismatch = true; snapDate = snap.date; snapStock = snap.stock; }
+    }
+    return { pid: pid, name: p ? p.name : '(품목없음)', cut: p ? p.cut : '', unit: p ? inventoryUnitLabel(p.cut) : '단위',
+      prevStock: prevStock, prevStockRaw: rawPrev, mismatch: mismatch, snapDate: snapDate, snapStock: snapStock,
+      actualStock: actual, variance: Math.round((actual - prevStock) * 10) / 10, notEntered: !!notEntered };
+  }
+  const newItems = changes.map(c => histItem(c.pid, c.value, false)).concat(zeroList.map(z => histItem(z.pid, 0, true)));
+
+  // 재고 반영
+  function setTo(pid, v) {
+    const e = inventoryEnsureProduct(pid);
+    e.prev = v; e.receivedToday = 0; e.deductedToday = 0; e.stock = v;
+  }
+  changes.forEach(c => setTo(c.pid, c.value));
+  zeroList.forEach(z => setTo(z.pid, 0));
+
+  // 오늘 기록에 합치기 (나눠서 적용해도 한 장)
   if (!DB.inventory.stocktakeHistory) DB.inventory.stocktakeHistory = {};
-  const dateISO = todayLocalISO();
+  const prevItems = ((todayEntry && todayEntry.items) || []).filter(Boolean);
+  const byPid = {};
+  prevItems.forEach(it => { byPid[it.pid] = it; });
+  newItems.forEach(it => {
+    const old = byPid[it.pid];
+    if (old && !old.notEntered && it.notEntered) return;   // 안전: 센 기록을 0 기록으로 덮지 않음
+    if (old) { it.prevStock = old.prevStock; it.prevStockRaw = old.prevStockRaw; it.variance = Math.round((it.actualStock - old.prevStock) * 10) / 10; }
+    byPid[it.pid] = it;
+  });
   const entry = {
     appliedAt: new Date().toISOString(),
-    items: historyItems,
-    // ⭐ (2026-10-01 밤작업#377) 자동 0처리된 품목 목록 — 복구 도구가 참조
-    autoZeroPids: autoZero ? zeroChanges.map(function(z){ return z.pid; }) : [],
+    rule: 'v411',
+    applyCount: undo.applyCount,
+    items: Object.keys(byPid).map(k => byPid[k]),
+    autoZeroPids: Object.keys(byPid).filter(k => byPid[k].notEntered),
   };
-  DB.inventory.stocktakeHistory[dateISO] = entry;
-  saveInventoryDB('실사 일괄');   // (#407) 재고만 저장
-  // Firebase patch (전체 map 덮어쓰기 방지)
+  DB.inventory.stocktakeHistory[today] = entry;
+  saveInventoryDB('실사 일괄');
   if (typeof DB_REF !== 'undefined' && DB_REF) {
-    try {
-      _lastSaveTime = Date.now();
-      DB_REF.child('inventory/stocktakeHistory').update({ [dateISO]: entry });
-    } catch(_){}
+    try { _lastSaveTime = Date.now(); DB_REF.child('inventory/stocktakeHistory').update({ [today]: entry }); } catch(_){}
   }
-  try { auditLogAdd('월 실사 일괄 적용: ' + allChanges.length + '건 · 오차 이력 저장 (' + dateISO + ')' + (autoZero ? ' · 미입력→0 ' + zeroChanges.length + '건 포함' : '')); } catch(_){}
-
-  showToast(`✅ ${allChanges.length}개 품목 실사 적용 · 오차 리스트 생성` + (autoZero ? ' (미입력 ' + zeroChanges.length + '건 · 0 처리)' : ''));
+  try { auditLogAdd('📋 월 실사 적용 (' + today + ' · ' + undo.applyCount + '번째) · 입력 ' + changes.length + '건 = 현재고 · 미입력→0 ' + zeroList.length + '건 (합 ' + zSum.toFixed(1) + ')' + (keptToday ? ' · 오늘 이미 실사 ' + keptToday + '건 유지' : '') + (undelivered ? ' · ⚠ 배송완료 전 주문 ' + undelivered + '건' : '')); } catch(_){}
+  _invStkDraftClear();
+  showToast('✅ 실사 적용 · 입력 ' + changes.length + ' · 0 처리 ' + zeroList.length);
   inventoryRenderSummary();
   inventoryRenderStocktake();
-  // 오차 카드 자동 펼침
-  inventoryRenderStocktakeVariance(dateISO);
+  inventoryRenderStocktakeVariance(today);
 };
 
 // ⭐ (2026-08-13) 실사 오차 리스트 렌더 — 특정 날짜 이력 조회 · 자동 카드 생성
@@ -21703,7 +21813,7 @@ window._invBackfillVariance = _invBackfillVariance;
 window.inventoryRenderStocktakeVariance = function(dateISO) {
   if (!dateISO) return;
   if (!DB.inventory || !DB.inventory.stocktakeHistory) return;
-  const entry = _invBackfillVariance(DB.inventory.stocktakeHistory[dateISO], dateISO);
+  const entry = _invStkView(_invBackfillVariance(DB.inventory.stocktakeHistory[dateISO], dateISO));
   if (!entry) return;
   let card = document.getElementById('invVarianceCard');
   if (!card) {
@@ -21755,7 +21865,7 @@ window.inventoryRenderStocktakeVariance = function(dateISO) {
     const rowBg = variance === 0 ? 'background:#F5F5F5; color:#999;' : '';
     return '<tr style="' + rowBg + '">'
       + '<td>' + escapeHtmlSimple(it.cut) + '</td>'
-      + '<td><b>' + escapeHtmlSimple(it.name) + '</b></td>'
+      + '<td><b>' + escapeHtmlSimple(it.name) + '</b>' + (it.notEntered ? ' <span style="font-size:10px; color:#C62828; font-weight:700;">입력 없음 → 0</span>' : '') + '</td>'
       + '<td class="num" style="font-size:11px; color:var(--muted);">' + escapeHtmlSimple(it.unit) + '</td>'
       + '<td class="num">' + it.prevStock.toFixed(1)
       //   ⭐ (2026-10-01 밤작업#378) 재고 기록 불일치 표시
@@ -21799,7 +21909,7 @@ window.inventoryRenderStocktakeVariance = function(dateISO) {
     + '</div>'
     // 품목별 상세
     + '<div style="overflow-x:auto;"><table class="t" style="width:100%;">'
-    +   '<thead><tr><th>카테고리</th><th>품목</th><th class="num">단위</th><th class="num">기존 재고</th><th class="num">실사값</th><th class="num">오차</th></tr></thead>'
+    +   '<thead><tr><th>카테고리</th><th>품목</th><th class="num">단위</th><th class="num">실사 전 재고</th><th class="num">실사값</th><th class="num">오차</th></tr></thead>'
     +   '<tbody>' + detailRows + '</tbody>'
     + '</table></div>'
     + '</div>';
@@ -21814,7 +21924,7 @@ window.inventoryCloseVarianceCard = function() {
 
 window.inventoryPrintStocktakeVariance = function(dateISO) {
   if (!DB.inventory || !DB.inventory.stocktakeHistory) { alert('오차 이력이 없습니다.'); return; }
-  const entry = _invBackfillVariance(DB.inventory.stocktakeHistory[dateISO], dateISO);
+  const entry = _invStkView(_invBackfillVariance(DB.inventory.stocktakeHistory[dateISO], dateISO));
   if (!entry) { alert('해당 날짜 실사 이력이 없습니다: ' + dateISO); return; }
   const company = (DB.company && DB.company.name) || 'ALL THAT MEAT WHOLESALE PTY LTD';
   const byCat = {};
@@ -21903,7 +22013,7 @@ window.inventoryPrintStocktakeVariance = function(dateISO) {
 
 window.inventoryExportStocktakeVarianceCSV = function(dateISO) {
   if (!DB.inventory || !DB.inventory.stocktakeHistory) { alert('오차 이력이 없습니다.'); return; }
-  const entry = _invBackfillVariance(DB.inventory.stocktakeHistory[dateISO], dateISO);
+  const entry = _invStkView(_invBackfillVariance(DB.inventory.stocktakeHistory[dateISO], dateISO));
   if (!entry) { alert('해당 날짜 실사 이력이 없습니다: ' + dateISO); return; }
   const rows = [['카테고리', '품목', '단위', '기존 재고', '실사값', '오차']];
   entry.items.forEach(it => {
@@ -22441,6 +22551,7 @@ window.inventoryAutoApplyOneOrder = function(orderId) {
     const invItems = getInvoiceItems(o).filter(it => it && it._status !== 'cancelled');
     const perOrderMappings = [];
     const byProductBox = {}, byProductPack = {}, byProductKg = {};
+    const _wmPending = {};
 
     invItems.forEach((it, idx) => {
       if (!it.productId) return;
@@ -22448,14 +22559,14 @@ window.inventoryAutoApplyOneOrder = function(orderId) {
       if (!p) return;
       let targetPid = it.productId;
       let workedPid = null;
+      let _wmRank = 0, _wmShort = false;
       if (p.cut === '작업육') {
-        const m = matchWorkedMeatToRaw(p, it.notes);
-        if (m.auto && m.candidate) {
-          workedPid = p.id;
-          targetPid = m.candidate.id;
-        } else {
-          return; // 매칭 실패는 실패 리스트로만 처리
-        }
+        const r = resolveWorkedMeatRaw(p, it, _wmPending);   // (#412) 1·2·3순위
+        if (r.none) return;          // 차감 안 함 (작업비 등)
+        if (!r.pid) return;          // 매칭 실패는 실패 리스트로만 처리
+        workedPid = p.id;
+        targetPid = r.pid;
+        _wmRank = r.rank; _wmShort = !!r.short;
       } else if (!INVENTORY_CATEGORIES.includes(p.cut)) {
         return;
       }
@@ -22477,6 +22588,7 @@ window.inventoryAutoApplyOneOrder = function(orderId) {
         perOrderMappings.push({
           workedPid, rawPid: targetPid, itemIdx: idx,
           kg: addedKg, pack: addedPack, box: addedBox,
+          rank: _wmRank, short: _wmShort,
           at: new Date().toISOString()
         });
       }
@@ -22568,6 +22680,7 @@ window.inventoryApplyAllToday = function() {
   const byProductKg   = {}; // pid -> kg total
 
   const perOrderMappings = {};  // orderId → [{workedPid, rawPid, itemIdx, kg}] (감사 추적용)
+  const _wmPending = {};   // (#412)
   DB.orders.forEach(o => {
     if (o.status !== 'delivered') return;
     if (!pendingOrderIds.has(o.id)) return;
@@ -22582,15 +22695,15 @@ window.inventoryApplyAllToday = function() {
       if (!p) return;
       let targetPid = it.productId;
       let workedPid = null;
-      // 작업육 자동 매칭
+      let _wmRank = 0, _wmShort = false;
+      // 작업육 → 원료 (#412: 1·2·3순위 표 → 없으면 자동 매칭)
       if (p.cut === '작업육') {
-        const m = matchWorkedMeatToRaw(p, it.notes);
-        if (m.auto && m.candidate) {
-          workedPid = p.id;
-          targetPid = m.candidate.id;
-        } else {
-          return; // 매칭 실패 → 수동 리스트로만 처리
-        }
+        const r = resolveWorkedMeatRaw(p, it, _wmPending);
+        if (r.none) return;   // 차감 안 함
+        if (!r.pid) return;   // 매칭 실패 → 수동 리스트로만 처리
+        workedPid = p.id;
+        targetPid = r.pid;
+        _wmRank = r.rank; _wmShort = !!r.short;
       } else if (!INVENTORY_CATEGORIES.includes(p.cut)) {
         return; // 재고 관리 대상 아님
       }
@@ -22614,6 +22727,7 @@ window.inventoryApplyAllToday = function() {
         perOrderMappings[o.id].push({
           workedPid, rawPid: targetPid, itemIdx: idx,
           kg: addedKg, pack: addedPack, box: addedBox,
+          rank: _wmRank, short: _wmShort,
           at: new Date().toISOString()
         });
       }
@@ -22698,7 +22812,7 @@ window.inventoryReceiptRenderRows = function() {
   const wrap = document.getElementById('invReceiptMultiWrap');
   if (!wrap) return;
   if (!Array.isArray(window._invReceiptRows) || window._invReceiptRows.length === 0) {
-    window._invReceiptRows = [{ productId: '', qty: '' }];
+    window._invReceiptRows = [{ productId: '', qty: '', reason: '' }];
   }
   const rows = window._invReceiptRows;
   const rowsHtml = rows.map(function(r, i){
@@ -22713,6 +22827,7 @@ window.inventoryReceiptRenderRows = function() {
         }) + '</td>'
       + '<td style="padding:4px 6px; width:110px;"><input type="number" step="1" min="1" value="' + (r.qty || '') + '" placeholder="예: 5" onchange="inventoryReceiptRowChange(' + i + ",'qty',this.value)\" style=\"width:100%; text-align:right; padding:6px 8px; border:1px solid var(--line); border-radius:4px;\"></td>"
       + '<td style="padding:4px 6px; width:80px; color:var(--muted); font-size:12px; text-align:center;">' + unit + '</td>'
+      + '<td style="padding:4px 6px; min-width:150px;"><input type="text" value="' + escapeHtmlSimple(r.reason || '') + '" placeholder="예: 매입, 반품 재입고, 수량 정정" onchange="inventoryReceiptRowChange(' + i + ",'reason',this.value)\" style=\"width:100%; padding:6px 8px; border:1px solid var(--line); border-radius:4px;\"></td>"
       + '<td style="padding:4px 6px; width:50px; text-align:center;"><button class="btn sm danger" onclick="inventoryReceiptRemoveRow(' + i + ')" style="padding:3px 8px;">✕</button></td>'
       + '</tr>';
   }).join('');
@@ -22723,6 +22838,7 @@ window.inventoryReceiptRenderRows = function() {
     +   '<th style="padding:6px 8px; text-align:left;">품목</th>'
     +   '<th style="padding:6px 8px; text-align:right; width:110px;">수량</th>'
     +   '<th style="padding:6px 8px; text-align:center; width:80px;">단위</th>'
+    +   '<th style="padding:6px 8px; text-align:left;">사유 (자유입력)</th>'
     +   '<th style="padding:6px 8px; text-align:center; width:50px;"></th>'
     + '</tr></thead>'
     + '<tbody>' + rowsHtml + '</tbody>'
@@ -22750,14 +22866,14 @@ window.inventoryReceiptRowChange = function(idx, field, value) {
 
 window.inventoryReceiptAddRow = function() {
   if (!Array.isArray(window._invReceiptRows)) window._invReceiptRows = [];
-  window._invReceiptRows.push({ productId: '', qty: '' });
+  window._invReceiptRows.push({ productId: '', qty: '', reason: '' });
   inventoryReceiptRenderRows();
 };
 
 window.inventoryReceiptRemoveRow = function(idx) {
   if (!Array.isArray(window._invReceiptRows)) return;
   if (window._invReceiptRows.length <= 1) {
-    window._invReceiptRows[0] = { productId: '', qty: '' };
+    window._invReceiptRows[0] = { productId: '', qty: '', reason: '' };
   } else {
     window._invReceiptRows.splice(idx, 1);
   }
@@ -22766,7 +22882,7 @@ window.inventoryReceiptRemoveRow = function(idx) {
 
 window.inventoryReceiptClearAll = function() {
   window._invReceiptRows = [];
-  for (let i = 0; i < 7; i++) window._invReceiptRows.push({ productId: '', qty: '' });
+  for (let i = 0; i < 7; i++) window._invReceiptRows.push({ productId: '', qty: '', reason: '' });
   inventoryReceiptRenderRows();
 };
 
@@ -22782,7 +22898,7 @@ window.inventoryAddReceiptBulk = function() {
     if (!pid && (!r.qty || String(r.qty).trim() === '')) return;
     if (!pid) { errs.push('행 ' + (i+1) + ': 품목 미선택'); return; }
     if (isNaN(qty) || qty <= 0) { errs.push('행 ' + (i+1) + ': 수량 · 1 이상의 정수'); return; }
-    valid.push({ pid: pid, qty: qty });
+    valid.push({ pid: pid, qty: qty, reason: String(r.reason || '').trim() });
   });
   if (valid.length === 0) {
     alert('입력된 유효한 행이 없습니다.\n\n' + (errs.length ? '오류:\n' + errs.join('\n') : '품목과 수량을 입력해주세요.'));
@@ -22802,7 +22918,7 @@ window.inventoryAddReceiptBulk = function() {
     e.stock += v.qty;
     const p = DB.products.find(function(x){ return x.id === v.pid; });
     if (p && p.cut) cats.add(p.cut);
-    results.push({ name: p ? p.name : '(?)', qty: v.qty, unit: p ? inventoryUnitLabel(p.cut) : '단위' });
+    results.push({ name: p ? p.name : '(?)', qty: v.qty, unit: p ? inventoryUnitLabel(p.cut) : '단위', reason: v.reason });
     // ⭐ (2026-09-05 밤작업#335) 입출고 통합 이력 · 입고 라인 기록
     try {
       if (!DB.inventory) DB.inventory = {};
@@ -22810,13 +22926,13 @@ window.inventoryAddReceiptBulk = function() {
       DB.inventory.txnLog.push({
         ts: Date.now(), type: 'in', productId: v.pid,
         productName: p ? p.name : '(?)', cut: p ? (p.cut || '') : '',
-        qty: v.qty, reason: ''
+        qty: v.qty, reason: v.reason || ''
       });
       if (DB.inventory.txnLog.length > 500) DB.inventory.txnLog.splice(0, DB.inventory.txnLog.length - 500);
     } catch(_){}
   });
   saveInventoryDB('입고 등록');   // (#407) 재고만 저장
-  try { auditLogAdd('재고 다품목 입고 · ' + valid.length + '건 · ' + results.map(function(r){ return r.name + ' ' + r.qty + r.unit; }).join(', ').slice(0, 300)); } catch(_){}
+  try { auditLogAdd('재고 다품목 입고 · ' + valid.length + '건 · ' + results.map(function(r){ return r.name + ' ' + r.qty + r.unit + (r.reason ? ' (' + r.reason + ')' : ''); }).join(', ').slice(0, 300)); } catch(_){}
   try { if (typeof renderInventoryTxnLog === 'function') renderInventoryTxnLog(window._invTxnFilter || 'all'); } catch(_){}
   inventoryRenderSummary();
   inventoryRenderOutgoing();
@@ -22831,12 +22947,12 @@ window.inventoryAddReceiptBulk = function() {
   });
   // 폼 리셋 · 7행 빈 상태
   inventoryReceiptClearAll();
-  const summary = results.map(function(r){ return '  · ' + r.name + ' ' + r.qty + r.unit; }).join('\n');
+  const summary = results.map(function(r){ return '  · ' + r.name + ' ' + r.qty + r.unit + (r.reason ? ' (' + r.reason + ')' : ''); }).join('\n');
   showToast('📥 ' + valid.length + '개 품목 · 입고 완료');
   alert('✅ 일괄 입고 등록 완료 · ' + valid.length + '건\n\n' + summary + '\n\n📦 카테고리 현황에 즉시 반영되었습니다.');
 };
 
-// ⭐ (2026-09-05 밤작업#335) 다품목 일괄 출고 · 사유 자유입력 · 마이너스 재고 허용 · auditLog 없음
+// ⭐ (2026-09-05 밤작업#335) 다품목 일괄 출고 · 사유 자유입력 · 마이너스 재고 허용 · (#411 부터 auditLog 남김)
 window._invOutboundRows = null;
 window.inventoryOutboundRenderRows = function() {
   const wrap = document.getElementById('invOutboundMultiWrap');
@@ -22937,6 +23053,12 @@ window.inventoryAddOutboundBulk = function() {
   } else {
     if (!confirm('총 ' + valid.length + '개 품목 · 일괄 출고 등록 · 계속?')) return;
   }
+  // ⭐ (2026-12-03 밤작업#411) 큰 수량 한 번 더 확인 (12/1 앵거스 갈비 432 출고 같은 경우)
+  const _big = valid.filter(function(v){ return v.qty >= 50; });
+  if (_big.length) {
+    const _bl = _big.map(function(v){ const p = DB.products.find(function(x){ return x.id === v.pid; }); const cur = +(((DB.inventory || {}).byProduct || {})[v.pid] || {}).stock || 0; return '  • ' + (p ? p.name : v.pid) + ' ' + v.qty + ' 출고 (현재고 ' + (+cur).toFixed(1) + ')' + (v.reason ? '' : ' · 사유 없음'); }).join('\n');
+    if (!confirm('🔢 큰 수량 출고 확인\n\n' + _bl + '\n\n숫자가 맞습니까?')) return;
+  }
   const results = [];
   const cats = new Set();
   valid.forEach(function(v){
@@ -22959,6 +23081,8 @@ window.inventoryAddOutboundBulk = function() {
     } catch(_){}
   });
   saveInventoryDB('출고 등록');   // (#407) 재고만 저장
+  // ⭐ (2026-12-03 밤작업#411) 출고도 작업 기록 (기기 이름은 auditLogAdd 가 붙임)
+  try { auditLogAdd('재고 다품목 출고 · ' + valid.length + '건 · ' + results.map(function(r){ return r.name + ' ' + r.qty + r.unit + (r.reason ? ' (' + r.reason + ')' : ' (사유 없음)'); }).join(', ').slice(0, 300)); } catch(_){}
   inventoryRenderSummary();
   inventoryRenderOutgoing();
   cats.forEach(function(cut){
