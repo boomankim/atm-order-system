@@ -1063,6 +1063,10 @@ function cleanupCustomPriceKeys() {
 }
 
 function migrateFavoritePairs() {
+  // ⭐ (2026-12-05 #417) 전: 즐겨찾기가 비어 있는 거래처(서버엔 빈 목록이 안 남음)가 하나라도 있으면
+  //   앱을 열 때마다 "모든" 거래처 즐겨찾기를 이 기기 화면 값으로 번호 위치에 다시 씀 (기기마다 184곳)
+  //   → 다른 휴대폰에서 방금 바꾼 즐겨찾기를 옛 값으로 덮을 수 있었음
+  //   후: 옛 형식(favoriteProductIds)이 실제로 있는 거래처만 그 거래처 1곳을 id 로 저장 · 빈 거래처는 화면에서만 [] 로
   if (!Array.isArray(DB.customers)) return;
   let changed = 0;
   for (const c of DB.customers) {
@@ -1070,20 +1074,14 @@ function migrateFavoritePairs() {
     if (!Array.isArray(c.favoritePairs)) {
       const old = Array.isArray(c.favoriteProductIds) ? c.favoriteProductIds : [];
       c.favoritePairs = old.map(id => ({ productId: id, notes: '' }));
-      changed++;
+      if (old.length && c.id) {
+        changed++;
+        try { saveEntityField('customers', c.id, 'favoritePairs'); } catch(e) { console.warn('favoritePairs 저장 실패:', e); }
+      }
     }
   }
   if (changed > 0) {
     saveLocalDB();
-    if (typeof DB_REF !== 'undefined' && DB_REF) {
-      try {
-        DB.customers.forEach((c, idx) => {
-          if (c && Array.isArray(c.favoritePairs)) {
-            DB_REF.child('customers/' + idx + '/favoritePairs').set(c.favoritePairs);
-          }
-        });
-      } catch(e) { console.warn('favoritePairs Firebase 저장 실패:', e); }
-    }
     console.info('favoritePairs 마이그레이션 완료 — ' + changed + '개 거래처 변환');
   }
 }
@@ -2543,7 +2541,7 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 416;
+const APP_VERSION = 417;
 const APP_VERSION_DATE = '05/12';
 function _appVerBadge() {
   let latest = 0;
@@ -24212,6 +24210,12 @@ function _coerceArrayFields(obj) {
       obj[k] = Object.values(v).filter(function(x) { return x !== null && x !== undefined; });
     }
   });
+  // ⭐ (2026-12-05 #417) 주문 목록 중간 빈칸 방어 · #416 부터 새 주문은 끝 칸 1건씩 들어오므로
+  //   이 기기가 앞 칸을 아직 못 받은 순간에는 배열에 빈칸(null)이 생길 수 있음 → 화면 코드가 o.customerId 에서 멈춤
+  //   주문은 모두 id 로 서버 위치를 찾아 저장하므로 화면용 목록에서 빈칸을 빼도 안전
+  if (Array.isArray(obj.orders) && obj.orders.some(function(x) { return !x; })) {
+    obj.orders = obj.orders.filter(function(x) { return !!x; });
+  }
   // ⭐ (2026-11-03 #396) 주문 품목 목록(items/invoiceItems)이 배열이 아닌 깨진 데이터 방어
   //   사고: COKCO 4081 · invoiceItems = {"6":{notes}} (메모 한 칸만 저장) → 인보이스 준비 흰 화면
   //   items: 객체면 번호 순서대로 배열로 변환 / invoiceItems: 객체이거나 품목 없는 줄이 섞이면 깨진 것으로 보고 이 기기에서만 무시
