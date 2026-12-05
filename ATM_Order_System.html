@@ -1583,10 +1583,19 @@ function saveDB() {
 
 // 내부 헬퍼: 서버에서 entity ID 로 실제 인덱스를 찾고, mutator 로 update payload 생성 후 저장.
 // mutator(serverIdx) → { 'orders/47/status': 'invoiced', ... } 형태의 update 객체 반환
+const _SAVE_BY_ID_INDEXED = ['orders', 'customers', 'payments', 'creditNotes'];   // (#416) 규칙에 id 인덱스 있는 곳
 function _saveByIdSafe(entityType, entityId, mutator, opLabel) {
   if (!DB_REF) return;
   _lastSaveTime = Date.now();
-  DB_REF.child(entityType).once('value').then(snap => {
+  // (#416) 먼저 인덱스로 그 1건만 · 못 찾으면 예전처럼 전체 받아서 확인
+  const _fetch = (_SAVE_BY_ID_INDEXED.indexOf(entityType) >= 0 && entityId)
+    ? DB_REF.child(entityType).orderByChild('id').equalTo(entityId).once('value').then(function(s1) {
+        const v1 = s1.val();
+        if (v1 && typeof v1 === 'object' && Object.keys(v1).some(function(k) { return v1[k] && v1[k].id === entityId && /^\d+$/.test(k); })) return s1;
+        return DB_REF.child(entityType).once('value');
+      }).catch(function() { return DB_REF.child(entityType).once('value'); })
+    : DB_REF.child(entityType).once('value');
+  _fetch.then(snap => {
     const serverList = snap.val();
     if (!Array.isArray(serverList) && (typeof serverList !== 'object' || serverList === null)) {
       console.error('❌ [' + opLabel + '] 서버 ' + entityType + ' 배열이 아님, 저장 취소');
@@ -1731,8 +1740,139 @@ function saveEntity(entityType, entityId, value) {
 // 신규 entity 를 안전하게 array 끝에 추가 — Firebase 트랜잭션으로
 // 동시 push 시 인덱스 충돌 (orders[5] 가 두 명 모두라서 한쪽이 덮어쓰기) 회피.
 // 로컬 DB는 이미 push 되었다고 가정 (호출 전에 DB[entityType].push() 했어야 함).
+// ⭐ (2026-12-04 #416) 주문 "1건만" 찾기 · "1건만" 붙이기
+//   전: 주문 확인·저장 때마다 서버 orders 전체(약 6.6MB · 4,700건+)를 받거나 통째로 다시 올림
+//       → 거래처 휴대폰 전송 "버퍼링" · 사무실 계근·인보이스 저장도 칸 하나에 6.6MB
+//   후: Firebase 인덱스(orders .indexOn: id · submissionId · 이미 규칙에 있음)로 그 주문 1건만 받기
+//       새 주문은 맨 끝 번호 다음 칸 하나만 트랜잭션으로 차지 (orders/<n> · 수 KB)
+//       저장 구조(번호순 배열)는 그대로 → 예전 버전 기기와 섞여도 안전
+async function _ordersFindOne(field, value) {
+  if (typeof DB_REF === 'undefined' || !DB_REF || value == null || value === '') return null;
+  const snap = await DB_REF.child('orders').orderByChild(field).equalTo(value).once('value');
+  const v = snap.val();
+  if (!v || typeof v !== 'object') return null;
+  const keys = Object.keys(v).filter(function(k) { return v[k] && /^\d+$/.test(k); });
+  if (!keys.length) return null;
+  keys.sort(function(a, b) { return Number(a) - Number(b); });
+  return { idx: Number(keys[0]), o: v[keys[0]], count: keys.length };
+}
+async function _ordersFindSubmitted(order, submissionId) {
+  let r = submissionId ? await _ordersFindOne('submissionId', submissionId) : null;
+  if (!r && order && order.id) r = await _ordersFindOne('id', order.id);
+  return r;
+}
+// 같은 기기에서 같은 주문을 동시에 두 번 붙이지 않게 (전송 화면 · 미전송 상자 · [다시 보내기])
+window._atmAppendInflight = window._atmAppendInflight || {};
+function _atmDevKey() {
+  try { let k = localStorage.getItem('atm_dev_key'); if (!k) { k = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); localStorage.setItem('atm_dev_key', k); } return k; }
+  catch (_) { return 'd_nostore'; }
+}
+async function _ordersAppendSafe(order, submissionId) {
+  const _k = String(submissionId || (order && order.id) || '');
+  const _inf = _k ? window._atmAppendInflight[_k] : null;
+  if (_inf && (Date.now() - _inf.at) < 15000) {
+    // 이 기기에서 이미 보내는 중 → 그 결과를 같이 기다림 (15초 넘게 응답 없으면 새로 시도)
+    const r0 = await Promise.race([_inf.p, new Promise(function(res) { setTimeout(function() { res(null); }, Math.max(500, 15000 - (Date.now() - _inf.at))); })]);
+    if (r0 && r0.ok) return r0;
+  }
+  const p = _ordersAppendSafeInner(order, submissionId);
+  if (_k) window._atmAppendInflight[_k] = { p: p, at: Date.now() };
+  try { return await p; }
+  finally { if (_k && window._atmAppendInflight[_k] && window._atmAppendInflight[_k].p === p) delete window._atmAppendInflight[_k]; }
+}
+async function _ordersAppendSafeInner(order, submissionId) {
+  if (typeof DB_REF === 'undefined' || !DB_REF || !order) return { ok: false };
+  const ex = await _ordersFindSubmitted(order, submissionId);
+  if (ex) return { ok: true, idx: ex.idx, existing: ex.o, already: true };
+  // 같은 주문을 두 곳(전송 화면 + 미전송 상자 · 두 기기)이 동시에 붙이지 않게 · 작은 잠금 (주문마다 1개 · 60초)
+  const lockKey = String(submissionId || order.id || '').replace(/[.#$\[\]\/]/g, '_');
+  if (!lockKey) return { ok: false };
+  const lockRef = DB_REF.child('orderSubmitLocks/' + lockKey);
+  const myTok = Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+  const myDev = _atmDevKey();
+  let lk = null;
+  try {
+    lk = await lockRef.transaction(function(cur) {
+      // 다른 기기가 20초 안에 잡은 잠금이면 기다림 · 같은 기기 잠금은 (위에서 이미 한 번에 하나만 보내므로) 이어받음
+      if (cur && cur.tok && cur.dev !== myDev && (Date.now() - (+cur.at || 0)) < 20000) return;
+      return { tok: myTok, dev: myDev, at: Date.now(), orderNo: order.orderNo || '' };
+    }, null, false);
+  } catch (eL) { lk = null; }
+  if (!lk || !lk.committed) {
+    // 다른 곳이 붙이는 중 → 잠깐 기다렸다가 이미 들어갔는지만 확인
+    await new Promise(function(r) { setTimeout(r, 2500); });
+    const ex2 = await _ordersFindSubmitted(order, submissionId);
+    if (ex2) return { ok: true, idx: ex2.idx, existing: ex2.o, already: true };
+    return { ok: false, busy: true };
+  }
+  const _unlock = function() { try { lockRef.remove().catch(function(){}); } catch(_){} };
+  // 잠금 잡은 뒤 한 번 더 확인 (잠금 직전에 다른 곳이 끝냈을 수 있음)
+  const ex3 = await _ordersFindSubmitted(order, submissionId);
+  if (ex3) { _unlock(); return { ok: true, idx: ex3.idx, existing: ex3.o, already: true }; }
+  const ls = await DB_REF.child('orders').orderByKey().limitToLast(1).once('value');
+  const lv = ls.val();
+  let n = 0;
+  if (lv && typeof lv === 'object') {
+    const ks = Object.keys(lv).filter(function(k) { return /^\d+$/.test(k); }).map(Number);
+    if (ks.length) n = Math.max.apply(null, ks) + 1;
+  }
+  const body = JSON.parse(JSON.stringify(order));
+  for (let t = 0; t < 40; t++) {
+    _lastSaveTime = Date.now();
+    const r = await DB_REF.child('orders/' + n).transaction(function(cur) {
+      if (cur === null || cur === undefined) return body;
+      return;   // 이미 다른 주문이 차지 → 다음 칸
+    }, null, false);
+    if (r && r.committed) {
+      _lastSaveTime = Date.now();
+      try { console.info('[#416] 주문 1건 저장 · orders/' + n + ' · ' + (order.orderNo || order.id)); } catch(_){}
+      _unlock();
+      return { ok: true, idx: n };
+    }
+    n++;
+  }
+  _unlock();
+  return { ok: false };
+}
+
+// (#416) 안전망 · 아주 드물게(전송 중 인터넷 끊김 + 다시 보내기) 같은 주문이 두 칸에 들어가면
+//   직원 기기가 1분마다 확인 → 먼저 들어간 1건만 두고, 아직 '신규'인 뒤의 것은 취소 표시 + 작업 기록
+function _atmCancelDuplicateSubmissions() {
+  try {
+    if (typeof CUSTOMER_MODE !== 'undefined' && CUSTOMER_MODE) return;
+    if (window._atmTabLock && window._atmTabLock.isSecondary) return;
+    if (!Array.isArray(DB.orders)) return;
+    const seen = {};
+    DB.orders.forEach(function(o) {
+      if (!o || !o.submissionId || o.status === 'cancelled') return;
+      (seen[o.submissionId] = seen[o.submissionId] || []).push(o);
+    });
+    Object.keys(seen).forEach(function(sid) {
+      const g = seen[sid];
+      if (g.length < 2) return;
+      const keep = g[0];
+      g.slice(1).forEach(function(d) {
+        if (d.status !== 'new') return;   // 이미 계근·발행이 진행된 건은 건드리지 않음 (사무실 확인)
+        if ((d.items || []).some(function(it) { return it && it.actualWeightKg != null; })) return;
+        d.status = 'cancelled';
+        d.cancelNote = '자동 취소: 같은 주문 중복 접수 (원본 ' + (keep.orderNo || keep.id) + ')';
+        d.dupOf = keep.id;
+        saveEntityFields('orders', d.id, { status: d.status, cancelNote: d.cancelNote, dupOf: d.dupOf });
+        try { auditLogAdd('🧹 중복 접수 자동 취소: ' + (d.orderNo || d.id) + ' (원본 ' + (keep.orderNo || keep.id) + ')'); } catch(_){}
+      });
+    });
+  } catch (e) { console.warn('[#416] 중복 확인 오류:', e); }
+}
+setInterval(_atmCancelDuplicateSubmissions, 60000);
+
 function pushEntityToFirebase(entityType, newEntity) {
   if (!DB_REF || !newEntity) return;
+  if (entityType === 'orders') {   // (#416) 주문은 1건만 붙이기
+    _ordersAppendSafe(newEntity, newEntity.submissionId).then(function(r) {
+      if (!r || !r.ok) console.error('[#416] 주문 1건 저장 실패:', newEntity.orderNo || newEntity.id);
+    }).catch(function(e) { console.error('[#416] 주문 1건 저장 오류:', e); });
+    return;
+  }
   _lastSaveTime = Date.now();
   DB_REF.child(entityType).transaction(currentList => {
     const list = Array.isArray(currentList) ? currentList.slice() : [];
@@ -2403,8 +2543,8 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 415;
-const APP_VERSION_DATE = '04/12';
+const APP_VERSION = 416;
+const APP_VERSION_DATE = '05/12';
 function _appVerBadge() {
   let latest = 0;
   try { latest = +((DB && DB.settings && DB.settings.appLatestVersion) || 0); } catch(_){}
@@ -9646,32 +9786,19 @@ async function pendingQueueSubmit(entry) {
   try {
     const order = entry.order;
     const submissionId = entry.submissionId;
-    // 이미 서버에 있으면 성공 처리
-    try {
-      const snap = await DB_REF.child('orders').once('value');
-      const list = snap.val() || [];
-      const arr = Array.isArray(list) ? list : Object.values(list);
-      if (arr.find(o => o && (o.submissionId === submissionId || o.id === order.id))) return true;
-    } catch(_){}
+    // (#416) 이미 서버에 있으면 성공 · 없으면 1건만 붙이기 (orders 전체 받기·올리기 없음)
+    try { if (await _ordersFindSubmitted(order, submissionId)) return true; } catch(_){}
     const committed = await new Promise(resolve => {
       let done = false;
       const finish = ok => { if (!done) { done = true; resolve(ok); } };
-      const timer = setTimeout(() => finish(false), 10000);
-      try { _lastSaveTime = Date.now(); } catch(_){}
-      DB_REF.child('orders').transaction(currentList => {
-        const list2 = Array.isArray(currentList) ? currentList.slice() : [];
-        if (list2.some(x => x && (x.id === order.id || (submissionId && x.submissionId === submissionId)))) return list2;
-        list2.push(order);
-        return list2;
-      }, (error, ok) => { clearTimeout(timer); finish(!!(ok && !error)); });
+      const timer = setTimeout(() => finish(false), 15000);
+      _ordersAppendSafe(order, submissionId).then(r => { clearTimeout(timer); finish(!!(r && r.ok)); })
+        .catch(() => { clearTimeout(timer); finish(false); });
     });
     if (!committed) return false;
     // verify
     await new Promise(r => setTimeout(r, 700));
-    const snap2 = await DB_REF.child('orders').once('value');
-    const list2 = snap2.val() || [];
-    const arr2 = Array.isArray(list2) ? list2 : Object.values(list2);
-    return !!arr2.find(o => o && (o.submissionId === submissionId || o.id === order.id));
+    return !!(await _ordersFindSubmitted(order, submissionId));
   } catch(e) { console.warn('[pendingQueueSubmit] fail:', e); return false; }
 }
 let _pendingQueueLoopStarted = false;
@@ -9685,7 +9812,7 @@ async function pendingQueueRetryLoop() {
       const now = Date.now();
       for (const entry of q) {
         if (!entry) continue;
-        const last = entry.lastAttempt || 0;
+        const last = entry.lastAttempt || entry.addedAt || 0;   // (#416) 방금 넣은 건 30초 뒤부터 · 전송 화면과 겹치지 않게
         const wait = pendingQueueBackoffMs(entry.attempts || 0);
         if (now - last < wait) continue;
         entry.lastAttempt = now;
@@ -9820,9 +9947,8 @@ async function submitOrder(custId, deliveryDateISO) {
       // 같은 사인 재시도 — 서버에 이미 저장됐는지 확인
       if (DB_REF) {
         try {
-          const snap = await DB_REF.child('orders').once('value');
-          const list = snap.val() || [];
-          const existing = (Array.isArray(list) ? list : Object.values(list)).find(o => o && o.submissionId === submissionId);
+          const _f = await _ordersFindSubmitted(null, submissionId);   // (#416) 1건만 확인
+          const existing = _f ? _f.o : null;
           if (existing) {
             // 이미 서버에 있음 — 성공 처리
             CART = []; clearCartDraft();
@@ -9975,41 +10101,30 @@ async function submitOrder(custId, deliveryDateISO) {
     const timer = setTimeout(async () => {
       // ⭐ 12초 타임아웃 — 서버에 이미 저장됐을 수도 있으니 재조회
       try {
-        const snap = await DB_REF.child('orders').once('value');
-        const list = snap.val() || [];
-        const existing = (Array.isArray(list) ? list : Object.values(list)).find(o => o && (o.submissionId === submissionId || o.id === order.id));
-        if (existing) { _remapToExisting(existing); finish(true); return; }
+        const _f = await _ordersFindSubmitted(order, submissionId);   // (#416) 1건만 확인
+        if (_f && _f.o) { _remapToExisting(_f.o); finish(true); return; }
       } catch(_){}
       finish(false);
     }, 12000);
     _lastSaveTime = Date.now();
-    DB_REF.child('orders').transaction(currentList => {
-      const list = Array.isArray(currentList) ? currentList.slice() : [];
-      // ⭐ 중복 감지 2중: id 또는 submissionId 둘 중 하나라도 이미 있으면 skip
-      if (list.some(x => x && (x.id === order.id || (submissionId && x.submissionId === submissionId)))) return list;
-      list.push(order);
-      return list;
-    }, (error, committed, snapshot) => {
-      if (committed && !error) {
-        // ⭐ committed=true 지만 우리가 실제로 push 됐는지 확인 (다른 세션이 먼저 submissionId push 했으면 우리는 skip 됨).
-        //   최종 서버 상태에서 submissionId 로 존재 확인 → 다른 id 로 저장돼 있으면 로컬 remap.
-        try {
-          const finalList = snapshot && typeof snapshot.val === 'function' ? snapshot.val() : null;
-          if (finalList) {
-            const list = Array.isArray(finalList) ? finalList : Object.values(finalList);
-            const existing = list.find(o => o && ((submissionId && o.submissionId === submissionId) || o.id === order.id));
-            if (existing && existing.id !== order.id) _remapToExisting(existing);
-          }
-        } catch(_){}
+    // ⭐ (2026-12-04 #416) orders 전체(6.6MB) 트랜잭션 대신 → 끝 번호 다음 칸 1건만 (수 KB)
+    //   실패하면 한 번 더 · 그래도 안 되면 미전송 상자(#337 큐)가 30초~ 간격으로 다시 보냄
+    //   (예전: 실패 시 이 휴대폰의 DB 전체를 서버에 덮어씀 — 휴대폰 데이터가 옛것이면 다른 주문이 사라질 위험 → 뺌)
+    (async () => {
+      let r = null;
+      for (let att = 0; att < 2 && !(r && r.ok); att++) {
+        try { r = await _ordersAppendSafe(order, submissionId); }
+        catch (eA) { console.warn('[#416] 주문 저장 시도 ' + (att + 1) + ' 오류:', eA); r = null; }
+      }
+      if (r && r.ok) {
+        if (r.existing && r.existing.id !== order.id) _remapToExisting(r.existing);
         if (custForFav) saveEntityField('customers', custId, 'favoritePairs');
         finish(true);
       } else {
-        // ⭐ (2026-08-23 EMERGENCY 롤백) C-1 변경 되돌림 · 원본 fallback 복원
-        //   원인 · 밤작업 C-1 (전체 덮어쓰기 제거) 이후 주문이 계근에 안 넘어가는 문제 발생
-        //   조치 · 원래 로직 (DB_REF.set(DB) 폴백) 복원 · 안정성 최우선
-        DB_REF.set(DB).then(() => finish(true)).catch(() => finish(false));
+        try { auditLogAdd('⚠ 주문 저장 미완료 · 미전송 상자에서 다시 보냄: ' + order.orderNo); } catch(_){}
+        finish(false);
       }
-    });
+    })();
   });
 
   const stateEl = document.getElementById('submitState');
@@ -10028,10 +10143,8 @@ async function submitOrder(custId, deliveryDateISO) {
         try {
           // ⭐ (2026-08-28 밤작업B) 3초 후 재확인 · saved 없으면 자동 재저장 시도
           await new Promise(r => setTimeout(r, 3000));
-          const snap = await DB_REF.child('orders').once('value');
-          const list = snap.val() || [];
-          const arr = Array.isArray(list) ? list : Object.values(list);
-          const saved = arr.find(o => o && (o.submissionId === submissionId || o.id === order.id));
+          const _fs = await _ordersFindSubmitted(order, submissionId);   // (#416) 1건만 확인
+          const saved = _fs ? _fs.o : null;
           if (saved) {
             // ⭐ (2026-09-07 밤작업#337-L1) 서버 저장 확인 → 큐에서 제거
             try { pendingQueueRemove(order.id); renderPendingQueueBanner(); } catch(_){}
@@ -10054,23 +10167,11 @@ async function submitOrder(custId, deliveryDateISO) {
             let recovered = false;
             for (let att = 0; att < 2; att++) {
               try {
-                await new Promise((resolve, reject) => {
-                  DB_REF.child('orders').transaction(currentList => {
-                    const list2 = Array.isArray(currentList) ? currentList.slice() : [];
-                    if (list2.some(x => x && (x.id === order.id || (submissionId && x.submissionId === submissionId)))) return list2;
-                    list2.push(order);
-                    return list2;
-                  }, (error, committed) => {
-                    if (committed && !error) resolve();
-                    else reject(error || new Error('transaction not committed'));
-                  });
-                });
+                const _ra = await _ordersAppendSafe(order, submissionId);   // (#416) 1건만
+                if (!_ra || !_ra.ok) throw new Error('append not committed');
                 // 재확인
                 await new Promise(r => setTimeout(r, 800));
-                const snap2 = await DB_REF.child('orders').once('value');
-                const list3 = snap2.val() || [];
-                const arr3 = Array.isArray(list3) ? list3 : Object.values(list3);
-                if (arr3.find(o => o && (o.submissionId === submissionId || o.id === order.id))) {
+                if (await _ordersFindSubmitted(order, submissionId)) {
                   recovered = true;
                   try { pendingQueueRemove(order.id); renderPendingQueueBanner(); } catch(_){}
                   console.log('[C-2] ✅ 자동 재저장 성공 (시도 ' + (att+1) + '):', order.orderNo);
@@ -16335,10 +16436,8 @@ async function _issueInvoiceInner(orderId) {
       for (let attempt = 0; attempt < delays.length; attempt++) {
         await new Promise(r => setTimeout(r, delays[attempt]));
         try {
-          const snap = await DB_REF.child('orders').once('value');
-          const list = snap.val() || [];
-          const arr = Array.isArray(list) ? list : Object.values(list);
-          const saved = arr.find(x => x && x.id === orderId);
+          const _fi = await _ordersFindOne('id', orderId);   // (#416) 1건만 확인
+          const saved = _fi ? _fi.o : null;
           if (saved && saved.status === 'invoiced' && saved.invoiceNo === invoiceNo) {
             if (attempt > 0) {
               console.log('✅ [issueInvoice 검증] 시도 ' + (attempt+1) + '회 만에 저장 확인 · invoice=' + invoiceNo);
@@ -16671,17 +16770,10 @@ window.batchMarkDelivered = function() {
     if (!DB_REF) return true;
     _lastSaveTime = Date.now();
     try {
-      const snap = await DB_REF.child('orders').once('value');
-      const serverList = snap.val();
-      // 서버에서 각 orderId 의 인덱스 매핑
+      // (#416) 주문마다 1건씩 번호 확인 (orders 전체 받기 없음)
       const idxMap = {};
-      if (Array.isArray(serverList)) {
-        serverList.forEach((x, i) => { if (x && x.id) idxMap[x.id] = i; });
-      } else if (serverList && typeof serverList === 'object') {
-        Object.keys(serverList).forEach(k => {
-          if (serverList[k] && serverList[k].id) idxMap[serverList[k].id] = Number(k);
-        });
-      }
+      const _found = await Promise.all(targets.map(o => _ordersFindOne('id', o.id).catch(() => null)));
+      _found.forEach((f, i) => { if (f && Number.isFinite(f.idx)) idxMap[targets[i].id] = f.idx; });
       const update = {};
       targets.forEach(function(o) {
         const idx = idxMap[o.id];
