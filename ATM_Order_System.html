@@ -2541,8 +2541,8 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 417;
-const APP_VERSION_DATE = '05/12';
+const APP_VERSION = 418;
+const APP_VERSION_DATE = '07/12';
 function _appVerBadge() {
   let latest = 0;
   try { latest = +((DB && DB.settings && DB.settings.appLatestVersion) || 0); } catch(_){}
@@ -8311,6 +8311,9 @@ const NOU_UNIT_BTN = { '박스': 'BOX 박스', '작업중량': 'KG', '팩': 'PAC
 const NOU_UNIT_SHORT = { '박스': '박스', '작업중량': 'kg', '팩': '팩' };
 const NOU_FEE = /원밋|작업비|cutting fee|zero=>|발란스 수정|진공필름|vacumm|vacuum/i;   // 작업비 등 · 거래처에 안 보임
 const NOU_NUMITEM = /^\s*\d{5,}/;                                                        // 번호 품목 (16529 CHUCK EYE ROLL …) · 검색에서 숨김
+// (#418) 주문 품목이 아닌 것 8개 · 거래처 화면 어디에도 안 보임 (12/5 사용자 결정): 배송비 · 크레딧 적용 · BMK INVOICE · ATM · 유류비 · 물류비 · 스티커 2종
+const NOU_HIDE = /배송비|크레딧 적용|^\s*BMK INVOICE\s*$|^\s*ATM\s*$|유류비|물류비|스티커/i;
+function _nouNotOrderable(p) { const n = (p && p.name) || ''; return NOU_FEE.test(n) || NOU_HIDE.test(n); }
 const NOU_CATS = [['', '전체', 'All'], ['소고기', '소고기', 'Beef'], ['와규', '와규', 'Wagyu'], ['돼지고기', '돼지', 'Pork'], ['작업육', '작업육', 'Sliced'], ['가공', '가공육', 'Cured'], ['기타', '기타', 'Other']];
 const NOU_MAIN_CUTS = ['소고기', '와규', '돼지고기', '작업육', '가공육', '가공품'];
 const NOU_SYN = [
@@ -8345,7 +8348,8 @@ window._nou = null;        // { custId, tab, q, cat, units:{}, hist, last, pop, 
 window._nouRows = [];      // 지금 화면에 그려진 줄 (버튼이 번호로 가리킴)
 
 function _nouEligible(custId) {
-  return !!CUSTOMER_MODE && String(CUSTOMER_MODE) === String(custId) && NOU_CUSTOMERS.indexOf(String(custId)) >= 0;
+  // (#418 · 12/5 사용자 결정) BMK 시험 반응 좋음 → 거래처 본인 접속이면 모든 거래처가 새 화면 · 사무실 대리 입력은 기존 화면 그대로
+  return !!CUSTOMER_MODE && String(CUSTOMER_MODE) === String(custId);
 }
 function _nouEnabled(custId) {
   if (!_nouEligible(custId)) return false;
@@ -8415,7 +8419,7 @@ function _nouExpandQuery(qn) {
   return { strong: Object.keys(strong), weak: Object.keys(weak) };
 }
 function _nouHiddenInSearch(p) {
-  return !p || !p.active || NOU_FEE.test(p.name || '') || NOU_NUMITEM.test(p.name || '');
+  return !p || !p.active || _nouNotOrderable(p) || NOU_NUMITEM.test(p.name || '');
 }
 function _nouSearch() {
   const st = window._nou, hst = st.hist, pop = st.pop;
@@ -8553,7 +8557,7 @@ window.nouAllLast = function () {
   let n = 0;
   (st.last.items || []).forEach(function (it) {
     const p = it && _nouProd(it.productId);
-    if (!p || !p.active || NOU_FEE.test(p.name || '')) return;
+    if (!p || !p.active || _nouNotOrderable(p)) return;
     const q = _nouQty(it.quantity);
     if (q <= 0) return;
     const u = NOU_UNITS.indexOf(it.unit) >= 0 ? it.unit : '박스';
@@ -8676,7 +8680,7 @@ function _nouRenderAll() {
     const pairs = (Array.isArray(cust.favoritePairs) ? cust.favoritePairs : []).map(function (pair) {
       if (!pair || !pair.productId) return null;
       const p = _nouProd(pair.productId);
-      if (!p || !p.active) return null;
+      if (!p || !p.active || _nouNotOrderable(p)) return null;   // (#418) 주문 품목 아닌 것은 즐겨찾기에도 안 보임 (저장된 즐겨찾기는 그대로)
       return { p: p, notes: normalizeFavNotes(pair.notes) };
     }).filter(Boolean);
     pairs.sort(function (a, b) {
@@ -8692,7 +8696,7 @@ function _nouRenderAll() {
     });
   } else if (st.tab === 'last') {
     const last = st.last;
-    const items = last ? (last.items || []).filter(function (it) { const p = it && _nouProd(it.productId); return p && p.active && !NOU_FEE.test(p.name || ''); }) : [];
+    const items = last ? (last.items || []).filter(function (it) { const p = it && _nouProd(it.productId); return p && p.active && !_nouNotOrderable(p); }) : [];
     if (!items.length) h = '<div class="nou-empty">지난 주문이 없습니다.<br><small>No previous order.</small></div>';
     else {
       let when = '';
