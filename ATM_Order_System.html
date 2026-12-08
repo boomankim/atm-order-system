@@ -1433,7 +1433,13 @@ function _invRound(x) { return Math.round(x * 1e6) / 1e6; }
 // 날짜 넘김이 서버에 반영되기 전에 보낸 +/− 가 넘김에 섞이지 않게 · 넘김이 끝난 뒤 보냄
 function _invAfterRollover(fn) {
   const p = window._atmRolloverPromise;
-  if (p && typeof p.then === 'function') p.then(fn, fn); else fn();
+  if (!(p && typeof p.then === 'function')) { fn(); return; }
+  // (#419) 넘김이 끊긴 인터넷 등으로 오래 걸려도 +/− 저장을 붙잡아 두지 않음 (최대 15초)
+  //   넘김은 현재고(stock)를 건드리지 않으므로 먼저 가도 재고 숫자는 안전 · 오늘 입고/출고 칸만 영향
+  let done = false;
+  const go = function() { if (done) return; done = true; fn(); };
+  p.then(go, go);
+  setTimeout(go, 15000);
 }
 function saveInventoryDB(opLabel, opts) {
   const _absolute = !!(opts && opts.absolute);
@@ -1486,7 +1492,9 @@ function saveInventoryDB(opLabel, opts) {
             const a = nv[f], b = bv[f];
             if (_INV_DELTA_FIELDS.indexOf(f) >= 0 && (typeof a === 'number' || a == null) && (typeof b === 'number' || b == null)) {
               const d = _invRound((+a || 0) - (+b || 0));
-              if (d !== 0) up['inventory/' + p + '/' + f] = _invInc(d);
+              // (#419) 서버에 아직 없는 칸(b 없음)은 0 이어도 보냄 → increment(0) 이 0 을 만들어 둠
+              //   전: 새 품목이 재고 0 으로 생기면 "0 − 없음 = 0" 이라 안 보내서 서버엔 prev 만 남음 → 날짜 넘김 오류 (12/8 MELTIQUE)
+              if (d !== 0 || b == null) up['inventory/' + p + '/' + f] = _invInc(d);
             } else if (JSON.stringify(a) !== JSON.stringify(b)) {
               up['inventory/' + p + '/' + f] = (a === undefined ? null : JSON.parse(JSON.stringify(a)));
             }
@@ -2541,8 +2549,8 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 418;
-const APP_VERSION_DATE = '07/12';
+const APP_VERSION = 419;
+const APP_VERSION_DATE = '08/12';
 function _appVerBadge() {
   let latest = 0;
   try { latest = +((DB && DB.settings && DB.settings.appLatestVersion) || 0); } catch(_){}
@@ -20986,6 +20994,7 @@ function inventoryPackToBox(packTotal, cut) {
 function inventoryRolloverIfNeeded() {
   const today = todayLocalISO();
   const inv = DB.inventory;
+  if (!inv) return;
   if (!inv.lastResetDate) {
     // 첫 진입: 오늘 날짜로 초기화만
     inv.lastResetDate = today;
@@ -20993,32 +21002,132 @@ function inventoryRolloverIfNeeded() {
   }
   if (inv.lastResetDate === today) return; // 이미 오늘자
   if (inv.lastResetDate > today) return;    // (#413) 기기 시계가 늦음 · 거꾸로 넘기지 않음
-  _invRolloverApply(inv, today);
-  _invRolloverServer(today);
+  // (#419) 넘김이 실패해도 화면·배송 차감이 멈추지 않게 (12/8 재고현황 백지 · 명동 차감 누락)
+  try { _invRolloverApply(inv, today); } catch (e) { console.error('[#419] 날짜 넘김(이 기기 화면) 실패:', e); }
+  try { _invRolloverServer(today); } catch (e) { console.error('[#419] 날짜 넘김(서버) 시작 실패:', e); _invRolloverLog(today, e); }
 }
 
-// (#413) 날짜 넘김을 서버에서 하루 한 번만 · 서버에 있는 최신 재고 기준으로
-//   전에는 그날 처음 켠 기기가 자기 화면 재고 전체를 서버에 덮어썼음 (옛 숫자면 다른 기기 변경이 사라짐)
+// (#419) 날짜 넘김 · 서버 반영
+//   전(#413): inventory 전체(약 1.7MB)를 트랜잭션 한 번으로 → 보내는 사이 다른 PC 의 입고·출고·차감으로 서버가 바뀌어
+//             매번 거절 → 12/4 부터 서버 넘김이 한 번도 안 됨 (서버 lastResetDate 12/3 에 멈춤)
+//   지금: ① 작은 잠금(inventory/rolloverLock) 으로 오늘 넘김 담당 1대만 정함
+//         ② 그 기기만 서버 최신 재고 기준으로 칸별 update — 전재고=현재고 · 오늘 입고/출고 0 · 어제 기록 · 오래된 기록 정리
+//         ③ 현재고(stock)는 건드리지 않음 → 넘기는 순간 다른 PC 의 +/− 도 그대로 남음
+//         ④ 배송 차감 표시(deductedOrders)는 오늘 이전 것만 정리 (넘김 직후 오늘 차감 표시까지 지우지 않게)
+//         ⑤ lastResetDate 는 맨 마지막에 같은 update 로 → 중간에 끊기면 다음 기기가 다시 넘김
 function _invRolloverServer(today) {
   try { saveLocalDB(); } catch(_){}
   // 이 기기에서 넘긴 결과를 기준으로 삼음 → 넘김 자체는 +/− 로 다시 보내지 않음
   try { window._atmInvBaseMap = _atmInvFlatten(DB.inventory || {}); } catch(_){}
   if (typeof DB_REF === 'undefined' || !DB_REF) return;
   if (window._atmTabLock && window._atmTabLock.isSecondary) return;
+  if (window._atmRolloverPromise && window._atmRolloverDay === today) return;   // 이미 진행 중
   _lastSaveTime = Date.now();
-  const p = DB_REF.child('inventory').transaction(function(cur) {
-    if (!cur || typeof cur !== 'object' || !cur.byProduct) return;   // 서버 값 없음 · 그만
-    if (cur.lastResetDate && cur.lastResetDate >= today) return;      // 다른 기기가 이미 넘김 · 그만
-    if (!cur.lastResetDate) { cur.lastResetDate = today; return cur; }
-    _invRolloverApply(cur, today);
-    return cur;
-  }).then(function(r) {
+  window._atmRolloverDay = today;
+  const p = _invRolloverServerRun(today).then(function(r) {
     _lastSaveTime = Date.now();
-    try { console.info('[#413] 날짜 넘김 ' + today + ' · ' + (r && r.committed ? '이 기기가 서버에 반영' : '이미 다른 기기가 넘김')); } catch(_){}
-  }).catch(function(e) { console.error('[#413] 날짜 넘김 저장 실패:', e); })
-    .then(function() { if (window._atmRolloverPromise === p2) window._atmRolloverPromise = null; });
-  const p2 = p;
-  window._atmRolloverPromise = p2;
+    try { console.info('[#419] 날짜 넘김 ' + today + ' · ' + r); } catch(_){}
+  }).catch(function(e) {
+    console.error('[#419] 날짜 넘김 저장 실패:', e);
+    _invRolloverLog(today, e);
+  }).then(function() { if (window._atmRolloverPromise === p) window._atmRolloverPromise = null; });
+  window._atmRolloverPromise = p;
+}
+
+function _invRolloverDevKey() {
+  // 기기 이름 + 이 창 고유 번호 (같은 기기 두 창도 서로 다르게)
+  if (!window._atmRolloverMe) {
+    let k = 'dev';
+    try { k = localStorage.getItem('atm_dev_key') || 'dev'; } catch(_){}
+    window._atmRolloverMe = k + '_' + Math.random().toString(36).slice(2, 8);
+  }
+  return window._atmRolloverMe;
+}
+
+async function _invRolloverServerRun(today) {
+  const invRef = DB_REF.child('inventory');
+  const lr0 = (await invRef.child('lastResetDate').once('value')).val();
+  if (lr0 && lr0 >= today) return '이미 다른 기기가 넘김';
+  const me = _invRolloverDevKey();
+  const now = Date.now();
+  const lock = await invRef.child('rolloverLock').transaction(function(cur) {
+    if (cur && cur.day === today && cur.dev !== me && (now - (+cur.at || 0)) < 120000) return;   // 다른 기기가 2분 안에 잡음
+    return { day: today, dev: me, at: now };
+  });
+  if (!lock || !lock.committed) {
+    // 다른 기기가 넘기는 중 → 그 기기 넘김이 서버에 들어갈 때까지 이 기기의 +/− 저장을 잠깐 붙잡음 (최대 14초)
+    //   (시험: 안 기다리면 배송 차감이 넘김 사이에 먼저 들어가 "오늘 출고" 칸이 0 으로 덮임 · 현재고는 맞음)
+    const t0 = Date.now();
+    while (Date.now() - t0 < 14000) {
+      const v = (await invRef.child('lastResetDate').once('value')).val();
+      if (v && v >= today) return '다른 기기가 넘김 (기다린 뒤 이어서 저장)';
+      await new Promise(function(r) { setTimeout(r, 400); });
+    }
+    return '다른 기기가 넘기는 중 (14초 기다림 끝)';
+  }
+  const snap = await invRef.once('value');
+  const cur = snap.val() || {};
+  if (cur.lastResetDate && cur.lastResetDate >= today) return '이미 다른 기기가 넘김';
+  if (!cur.byProduct) return '서버 재고 없음 · 그만';
+  const up = _invRolloverUpdates(cur, today);
+  await invRef.update(up);
+  return '이 기기가 서버에 반영 (' + Object.keys(up).length + '곳 · 닫은 날 ' + (cur.lastResetDate || '-') + ')';
+}
+
+// 서버 재고(cur) → 넘김 update (inventory 기준 경로). stock 은 쓰지 않음 (없을 때만 0 을 만들어 둠)
+function _invRolloverUpdates(cur, today) {
+  const up = {};
+  const bp = cur.byProduct || {};
+  const closed = cur.lastResetDate || '';
+  const snapBP = {};
+  Object.keys(bp).forEach(function(pid) {
+    const e = bp[pid];
+    if (!e || typeof e !== 'object') return;
+    const st = +(e.stock || 0);
+    snapBP[pid] = { prev: +(e.prev || 0), receivedToday: +(e.receivedToday || 0), deductedToday: +(e.deductedToday || 0), stock: st };
+    up['byProduct/' + pid + '/prev'] = st;
+    up['byProduct/' + pid + '/receivedToday'] = 0;
+    up['byProduct/' + pid + '/deductedToday'] = 0;
+    if (typeof e.stock !== 'number') up['byProduct/' + pid + '/stock'] = (_invInc(0) || 0);
+  });
+  if (closed && closed < today) up['dailyHistory/' + closed] = { savedAt: new Date().toISOString(), byProduct: snapBP };
+  try {
+    const cutoff = new Date(today); cutoff.setDate(cutoff.getDate() - 30);
+    const cutoffISO = toLocalISODate(cutoff.toISOString());
+    Object.keys(cur.dailyHistory || {}).forEach(function(k) { if (k < cutoffISO) up['dailyHistory/' + k] = null; });
+    Object.keys(cur.rolloverLog || {}).forEach(function(k) { if (k < cutoffISO) up['rolloverLog/' + k] = null; });
+  } catch(_){}
+  const todayStart = new Date(today + 'T00:00:00').toISOString();
+  Object.keys(cur.deductedOrders || {}).forEach(function(oid) {
+    const v = cur.deductedOrders[oid];
+    if (typeof v !== 'string' || v < todayStart) up['deductedOrders/' + oid] = null;
+  });
+  try {
+    const wmd = cur.workedMeatDeductions;
+    if (wmd && typeof wmd === 'object') {
+      const cut = new Date(today + 'T00:00:00'); cut.setDate(cut.getDate() - 30);
+      const cutISO = cut.toISOString();
+      Object.keys(wmd).forEach(function(oid) {
+        const arr = Array.isArray(wmd[oid]) ? wmd[oid] : Object.values(wmd[oid] || {});
+        let last = '';
+        arr.forEach(function(d) { if (d && d.at && String(d.at) > last) last = String(d.at); });
+        if (last && last < cutISO) up['workedMeatDeductions/' + oid] = null;
+      });
+    }
+  } catch(_){}
+  up['lastResetDate'] = today;
+  return up;
+}
+
+// 넘김 실패 이유를 서버에 짧게 남김 (다음 원인 확인용) · inventory/rolloverLog/<날짜>
+function _invRolloverLog(today, e) {
+  try {
+    if (typeof DB_REF === 'undefined' || !DB_REF) return;
+    DB_REF.child('inventory/rolloverLog/' + today).set({
+      at: new Date().toISOString(), dev: _invRolloverDevKey(), v: (typeof APP_VERSION !== 'undefined' ? APP_VERSION : 0),
+      err: String((e && (e.message || e.code)) || e || '').slice(0, 300)
+    }).catch(function(){});
+  } catch(_){}
 }
 
 function _invRolloverApply(inv, today) {
@@ -21042,7 +21151,7 @@ function _invRolloverApply(inv, today) {
         stock: +(e.stock || 0)
       };
     });
-    inv.dailyHistory[closedDate] = {
+    if (closedDate) inv.dailyHistory[closedDate] = {
       savedAt: new Date().toISOString(),
       byProduct: snapByProduct
     };
@@ -21058,12 +21167,20 @@ function _invRolloverApply(inv, today) {
   // 날짜 바뀜 → 전체 품목 롤오버. 미달분 이월 없음 = 누계 그냥 0으로
   Object.keys(inv.byProduct).forEach(pid => {
     const e = inv.byProduct[pid];
+    if (!e || typeof e !== 'object') return;
+    // (#419) 빈 칸이면 0 (전: e.prev = e.stock 가 undefined → 서버 저장 오류 → 화면 백지)
+    if (typeof e.stock !== 'number') e.stock = +(e.stock || 0);
     e.prev = e.stock;
     e.receivedToday = 0;
     e.deductedToday = 0;
   });
-  // 어제 차감한 주문 기록은 유지 (다른 날 추적용)할 필요 없으니 정리
-  inv.deductedOrders = {};
+  // (#419) 차감 표시는 오늘 이전 것만 정리 (전: 전부 지움 → 넘김 직후 들어온 오늘 차감 표시까지 지워질 수 있었음)
+  try {
+    const _todayStart = new Date(today + 'T00:00:00').toISOString();
+    const _do = inv.deductedOrders || {};
+    Object.keys(_do).forEach(function(oid) { const v = _do[oid]; if (typeof v !== 'string' || v < _todayStart) delete _do[oid]; });
+    inv.deductedOrders = _do;
+  } catch(_) { inv.deductedOrders = {}; }
   // ⭐ (2026-11-27 밤작업#401) 작업육 수동 차감 기록 · 마지막 기록이 30일 지난 주문은 정리
   //   이 기록은 "오늘 배송완료 주문"의 중복 차감 확인에만 쓰임 → 옛 기록은 필요 없음 · 그동안 계속 쌓이기만 했음
   try {
@@ -24506,36 +24623,14 @@ async function autoSaveInvoice(orderId) {
   const dateStr = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}`;
   const dirHandle = await getBackupDirHandle();
 
-  // 1. JSON 백업 (조용히 처리 — 실패해도 Save As 창 안 뜨게)
-  //   ⭐ (2026-08-01) 핸들 만료 시 자동 다운로드 fallback 제거 → 우측 상단 pill 로만 안내
-  //   이유: 매 발행마다 Save As 창 뜨는 문제 근본 해결. 데이터는 Firebase 로 이미 안전.
-  try {
-    const json = JSON.stringify(DB, null, 2);
-    const jsonFilename = `ATM_backup_${ts}.json`;
-    if (dirHandle) {
-      try {
-        await writeToFolderPath(dirHandle, ['_백업(JSON)', dateStr], jsonFilename, json);
-      } catch(writeErr) {
-        const isStaleHandle =
-          (writeErr && writeErr.name === 'InvalidStateError') ||
-          (writeErr && writeErr.name === 'NotAllowedError') ||
-          (writeErr && writeErr.name === 'NotFoundError');
-        if (isStaleHandle) {
-          console.warn('백업 폴더 핸들 만료 — pill 안내 표시:', writeErr.name);
-          _backupDirHandle = null;
-          try { await idbSet('backupDirHandle', null); } catch(_){}
-          if (typeof window._showBackupFolderPill === 'function') window._showBackupFolderPill();
-          // 다운로드 fallback X — Save As 창 유발 방지
-        } else {
-          throw writeErr;
-        }
-      }
-    } else {
-      // 폴더 미지정 → 다운로드 없이 pill 안내만
-      // (#408) 폴더는 있는데 허락만 없으면 [허용하기] 안내가 이미 떠 있음 → "재지정" 안내 안 띄움
-      if (!window._atmFsNeedPerm && typeof window._showBackupFolderPill === 'function') window._showBackupFolderPill();
-    }
-  } catch(e) { console.warn('JSON 백업 실패:', e); }
+  // 1. (#419) 발행 때 전체 데이터 JSON 백업은 하지 않음
+  //   전: 발행할 때마다 DB 전체(약 16MB)를 _백업(JSON)/<날짜>/ 에 저장 → 하루 수십 개 · 수백 MB · 발행 PC 느려짐 (12/8 확인)
+  //   지금: 인보이스 PDF 만 · JSON 은 하루 1회 자동 백업 + [전체 백업] 버튼
+  //   폴더 미지정 안내(pill)는 그대로
+  if (!dirHandle) {
+    // (#408) 폴더는 있는데 허락만 없으면 [허용하기] 안내가 이미 떠 있음 → "재지정" 안내 안 띄움
+    if (!window._atmFsNeedPerm && typeof window._showBackupFolderPill === 'function') window._showBackupFolderPill();
+  }
 
   // 2. 인보이스 PDF
   if (typeof window.jspdf !== 'undefined' && typeof window.html2canvas !== 'undefined') {
