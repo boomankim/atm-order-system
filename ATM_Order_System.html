@@ -2549,8 +2549,8 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 419;
-const APP_VERSION_DATE = '08/12';
+const APP_VERSION = 420;
+const APP_VERSION_DATE = '09/12';
 function _appVerBadge() {
   let latest = 0;
   try { latest = +((DB && DB.settings && DB.settings.appLatestVersion) || 0); } catch(_){}
@@ -18876,6 +18876,32 @@ async function fileExistsInFolderPath(rootHandle, segments, filename) {
   }
 }
 
+// (#420) 거래처 폴더의 파일 이름 목록을 한 번만 읽어 둠 · 인보이스마다 폴더를 여는 대신 목록에서 찾음
+//   전: 4,800장 × (폴더 2번 열기 + 파일 찾기) = 약 14,000번 · 지금: 거래처 폴더 수(약 190)번
+//   목록을 못 읽으면(브라우저가 지원 안 함 등) null → 예전 방식(fileExistsInFolderPath)으로 확인
+async function _pdfFolderNameSet(rootHandle, segments, cache) {
+  const key = segments.join('/');
+  if (Object.prototype.hasOwnProperty.call(cache, key)) return cache[key];
+  let set = null;
+  try {
+    let dir = rootHandle, missing = false;
+    for (let i = 0; i < segments.length; i++) {
+      const seg = (segments[i] || '').toString().trim();
+      if (!seg) continue;
+      if (dir.name === seg) continue;
+      try { dir = await dir.getDirectoryHandle(seg, { create: false }); }
+      catch (e) { if (e && e.name === 'NotFoundError') { missing = true; break; } throw e; }
+    }
+    if (missing) set = new Set();                       // 폴더가 아직 없음 = 파일 없음
+    else if (dir && typeof dir.keys === 'function') {
+      set = new Set();
+      for await (const name of dir.keys()) set.add(name);
+    }
+  } catch (e) { set = null; }                            // 모르면 예전 방식으로
+  cache[key] = set;
+  return set;
+}
+
 async function exportInvoicePDFs(silent = false, onProgress = null) {
   const invoicedOrders = DB.orders.filter(o => ['invoiced','delivered'].includes(o.status));
   if (invoicedOrders.length === 0) {
@@ -18901,11 +18927,15 @@ async function exportInvoicePDFs(silent = false, onProgress = null) {
   }
   let saved = 0, failed = 0, skippedExisting = 0;
   let _idx = 0;
+  const _folderCache = {};   // (#420)
+  const _custById = {}; (DB.customers || []).forEach(function(c) { if (c && c.id) _custById[c.id] = c; });
   for (const o of invoicedOrders) {
     _idx++;
     try {
-      const cust = DB.customers.find(c => c.id === o.customerId) || { name:'미확인', contact:'', phone:'', address:'', terms:'' };
-      if (onProgress) await onProgress(_idx, invoicedOrders.length, `${o.invoiceNo || o.orderNo || ''} ${cust.name || ''}`.trim());
+      const cust = _custById[o.customerId] || { name:'미확인', contact:'', phone:'', address:'', terms:'' };
+      // (#420) 진행 표시는 50장마다 · 마지막 · 실제로 PDF 를 만들 때만 (전: 한 장마다 화면 다시 그리기 기다림 → 4,800번)
+      const _progTxt = `${o.invoiceNo || o.orderNo || ''} ${cust.name || ''}`.trim();
+      if (onProgress && (_idx === 1 || _idx % 50 === 0 || _idx === invoicedOrders.length)) await onProgress(_idx, invoicedOrders.length, _progTxt);
       // ⭐ (2026-09-23 밤작업#355) 이미 저장된 PDF는 건너뛰기 — 전체 백업 속도 대폭 개선
       //   안전 근거: 인보이스 수정 시 updateIssuedInvoice → autoSaveInvoice 가 같은 파일명으로
       //             즉시 덮어쓰므로, 폴더의 PDF는 항상 최신 상태. 전체 백업이 다시 그릴 필요 없음.
@@ -18914,10 +18944,15 @@ async function exportInvoicePDFs(silent = false, onProgress = null) {
       const _dateStr = toLocalISODate(o.invoicedAt || o.orderDate);
       const _custName = cust.name.replace(/[\/:*?"<>|]/g, '_');
       const _pdfFilename = `${o.invoiceNo || o.orderNo}_${_dateStr}_${_custName}.pdf`;
-      if (dirHandle && await fileExistsInFolderPath(dirHandle, ['ATM Invoice', _custName], _pdfFilename)) {
-        skippedExisting++;
-        continue;   // PDF 생성 자체를 건너뜀 (html2canvas·jsPDF 비용 회피)
+      if (dirHandle) {
+        const _names = await _pdfFolderNameSet(dirHandle, ['ATM Invoice', _custName], _folderCache);
+        const _exists = _names ? _names.has(_pdfFilename) : await fileExistsInFolderPath(dirHandle, ['ATM Invoice', _custName], _pdfFilename);
+        if (_exists) {
+          skippedExisting++;
+          continue;   // PDF 생성 자체를 건너뜀 (html2canvas·jsPDF 비용 회피)
+        }
       }
+      if (onProgress && !(_idx === 1 || _idx % 50 === 0 || _idx === invoicedOrders.length)) await onProgress(_idx, invoicedOrders.length, _progTxt);
       const totals = computeTotals(o);
       container.innerHTML = buildInvoiceHTML(o, cust, totals);
       await new Promise(r => setTimeout(r, 80));
@@ -18944,6 +18979,7 @@ async function exportInvoicePDFs(silent = false, onProgress = null) {
         try {
           const pdfBlob = doc.output('blob');
           await writeToFolderPath(dirHandle, ['ATM Invoice', _custName], _pdfFilename, pdfBlob);
+          try { const _ns = _folderCache['ATM Invoice/' + _custName]; if (_ns) _ns.add(_pdfFilename); } catch(_){}   // (#420) 같은 이름 두 번 만들지 않게
         } catch(e) {
           console.warn('인보이스 PDF 폴더 저장 실패:', _pdfFilename, e);
           failed++;
@@ -19007,7 +19043,8 @@ async function exportAll(silent = false) {
   const ts = `${now.getFullYear()}${pad(now.getMonth()+1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
   const dateStr = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}`;
   const filename = `ATM_backup_${ts}.json`;
-  const json = JSON.stringify(DB, null, 2);
+  // (#420) 줄 바꿈·들여쓰기 없이 저장 · 약 16MB → 10MB · 복원(importAll)은 JSON.parse 라 그대로 읽음
+  const json = JSON.stringify(DB);
   const dirHandle = await getBackupDirHandle();
   if (dirHandle) {
     try {
