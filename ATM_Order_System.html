@@ -2549,7 +2549,7 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 420;
+const APP_VERSION = 421;
 const APP_VERSION_DATE = '09/12';
 function _appVerBadge() {
   let latest = 0;
@@ -19049,6 +19049,7 @@ async function exportAll(silent = false) {
   if (dirHandle) {
     try {
       await writeToFolderPath(dirHandle, ['_백업(JSON)', dateStr], filename, json);
+      try { localStorage.setItem('atm_last_json_backup_at', String(Date.now())); } catch(_){}   // (#421)
       if (!silent) showToast(`✅ 백업 저장 완료 — 📁 _백업(JSON)/${dateStr}/${filename}`);
       return { success: true, filename, folder: `_백업(JSON)/${dateStr}` };
     } catch(e) { console.warn('폴더 저장 실패, 다운로드로 대체:', e); }
@@ -24483,6 +24484,18 @@ function initApp(data) {
 //  AUTO-BACKUP: 매일 정해진 시각에 JSON 자동 백업 (디바이스 단위)
 // =========================================================================
 const AUTO_BACKUP_KEY = 'atm_last_auto_backup_date';
+// (#421) 백업 폴더를 허락 창·안내 없이 확인 · 허락이 이미 있으면 핸들, 아니면 null
+async function _atmBackupDirSilent() {
+  try {
+    let h = _masterDirHandle;
+    if (!h) { h = await _atmTimeout(idbGet('masterDirHandle'), 3000, null); if (h) _masterDirHandle = h; }
+    if (!h) h = _backupDirHandle || await _atmTimeout(idbGet('backupDirHandle'), 3000, null);
+    if (!h || typeof h.queryPermission !== 'function') return null;
+    const p = await _atmTimeout(h.queryPermission({ mode: 'readwrite' }), 3000, 'timeout');
+    return p === 'granted' ? h : null;
+  } catch (_) { return null; }
+}
+
 async function checkAutoBackup(opts) {
   opts = opts || {};
   try {
@@ -24491,7 +24504,9 @@ async function checkAutoBackup(opts) {
     const mode = settings.autoBackupMode || 'both'; // 'scheduled' | 'onOpen' | 'both'
     const hour = (typeof settings.autoBackupHour === 'number') ? settings.autoBackupHour : 22;
     if (!enabled) return;
-    if (!_backupDirHandle) return; // 폴더 미설정이면 자동 백업 skip (조용히)
+    // (#421) 전: _backupDirHandle(예전 개별 폴더)만 봄 → 8/11 통합 폴더로 바뀐 뒤 늘 비어 있어 자동 백업이 한 번도 안 됨
+    //   지금: 통합 폴더(또는 예전 폴더)를 허락 창 없이 조용히 확인 · 허락이 이미 있을 때만 저장
+    if (!(await _atmBackupDirSilent())) return; // 폴더 미설정 · 허락 없음 → skip (조용히)
 
     const today = todayLocalISO();
     const last = localStorage.getItem(AUTO_BACKUP_KEY) || '';
@@ -24660,11 +24675,22 @@ async function autoSaveInvoice(orderId) {
   const dateStr = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}`;
   const dirHandle = await getBackupDirHandle();
 
-  // 1. (#419) 발행 때 전체 데이터 JSON 백업은 하지 않음
-  //   전: 발행할 때마다 DB 전체(약 16MB)를 _백업(JSON)/<날짜>/ 에 저장 → 하루 수십 개 · 수백 MB · 발행 PC 느려짐 (12/8 확인)
-  //   지금: 인보이스 PDF 만 · JSON 은 하루 1회 자동 백업 + [전체 백업] 버튼
-  //   폴더 미지정 안내(pill)는 그대로
-  if (!dirHandle) {
+  // 1. 전체 데이터 JSON 백업 — (#421) 이 기기 마지막 JSON 이 1시간 넘었을 때만
+  //   #419 이전: 발행할 때마다 16MB → 하루 수십 개 · 수백 MB · 발행 PC 느려짐
+  //   #419: 발행 때 JSON 뺌 → 그런데 하루 1회 자동 백업이 8/11 부터 동작 안 하고 있어서 12/9 JSON 0개 (확인)
+  //   #421: 발행 때 1시간에 1번 (공백 최대 1시간 · 하루 약 8개) · 자동 백업도 고침 · [전체 백업]·자동 백업도 시각 기록
+  if (dirHandle) {
+    let _lastJ = 0;
+    try { _lastJ = +(localStorage.getItem('atm_last_json_backup_at') || 0); } catch(_){}
+    if (!(Date.now() - _lastJ < 3600000)) {
+      try {
+        await writeToFolderPath(dirHandle, ['_백업(JSON)', dateStr], `ATM_backup_${ts}.json`, JSON.stringify(DB));
+        try { localStorage.setItem('atm_last_json_backup_at', String(Date.now())); } catch(_){}
+      } catch(e) {
+        console.warn('[#421] 발행 JSON 백업 실패 (조용히 · PDF 는 계속):', e);
+      }
+    }
+  } else {
     // (#408) 폴더는 있는데 허락만 없으면 [허용하기] 안내가 이미 떠 있음 → "재지정" 안내 안 띄움
     if (!window._atmFsNeedPerm && typeof window._showBackupFolderPill === 'function') window._showBackupFolderPill();
   }
