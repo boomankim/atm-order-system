@@ -2549,8 +2549,8 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 421;
-const APP_VERSION_DATE = '09/12';
+const APP_VERSION = 422;
+const APP_VERSION_DATE = '11/12';
 function _appVerBadge() {
   let latest = 0;
   try { latest = +((DB && DB.settings && DB.settings.appLatestVersion) || 0); } catch(_){}
@@ -16184,6 +16184,17 @@ async function _issueInvoiceInner(orderId) {
       try { auditLogAdd('⚠ 같은 줄 2번 경고 후 발행: ' + (o.orderNo || o.id) + ' · ' + _dups.join(' ')); } catch(_){}
     }
   } catch(_){}
+  // ⭐ (2026-12-11 #422) 단가 0 줄 경고 · 205110 채끝 $0 발행 사고 재발 방지
+  try {
+    const _zc = DB.customers.find(c => c.id === o.customerId);
+    const _zero = getInvoiceItems(o).filter(it => it && it._status !== 'cancelled' && Number(it.actualWeightKg) > 0)
+      .filter(it => { const p = DB.products.find(x => x.id === it.productId); return !(Number(lineUnitPrice(it, p, _zc)) > 0); })
+      .map(it => { const p = DB.products.find(x => x.id === it.productId); return '· ' + (p ? p.name : '(품목)') + ' ' + it.actualWeightKg + 'kg'; });
+    if (_zero.length) {
+      if (!confirm('⚠ 단가가 $0 인 품목이 있습니다 (' + _zero.length + '줄)\n\n' + _zero.join('\n') + '\n\n이대로 발행하면 인보이스에 $0 으로 찍힙니다.\n단가를 넣으려면 [취소] · 정말 무료면 [확인].')) return;
+      try { auditLogAdd('⚠ 단가 $0 경고 후 발행: ' + (o.orderNo || o.id) + ' · ' + _zero.join(' ')); } catch(_){}
+    }
+  } catch(_){}
   if (!confirm(`인보이스를 발행합니다.\n총액: $${fmtMoney(t.grand)} (GST 포함)\n\n발행 후에는 단가 수정이 불가합니다. 진행할까요?`)) return;
 
   // ⭐ (2026-09-08 밤작업#339 · Layer C) 사전 검증 · 서버에 이미 invoiceNo 배정됐는지 확인
@@ -16216,6 +16227,40 @@ async function _issueInvoiceInner(orderId) {
           alert('⛔ 창고에서 계근이 다시 열렸거나 아직 끝나지 않은 주문입니다.\n\n창고에서 [계근 완료] 후 다시 발행하세요.');
           try { _applyServerStatusToLocal(o, _remoteO); auditLogAdd('🛡️ 발행 차단 (서버 상태 ' + _remoteO.status + '): ' + (o.orderNo||orderId)); } catch(_){}
           return;
+        }
+        // ⭐ (2026-12-11 #422) 발행 전 · 이 화면의 단가·무게 목록이 서버와 같은지 확인 · 다르면 이 화면 값으로 서버에 저장하고 확인한 뒤 발행
+        //   (205110 사고: 화면엔 $33.50 · 서버엔 $0 인 채로 발행 → 인쇄·PDF $0)
+        if (_remoteO && o.invoiceItems) {
+          const _ik = Object.keys(_remoteVal).find(k => _remoteVal[k] && _remoteVal[k].id === orderId && /^\d+$/.test(k));
+          const _norm = function(list) {
+            return JSON.stringify((Array.isArray(list) ? list : (list && typeof list === 'object' ? Object.keys(list).sort((a,b)=>a-b).map(k => list[k]) : []))
+              .map(it => it ? [it.productId || '', it.lineUnitPrice == null ? null : Number(it.lineUnitPrice), it.actualWeightKg == null ? null : Number(it.actualWeightKg), it._status || '', it.quantity == null ? null : Number(it.quantity), it.unit || ''] : null));
+          };
+          if (_ik != null && _norm(_remoteO.invoiceItems) !== _norm(o.invoiceItems)) {
+            const _pp = function(list) { return (Array.isArray(list) ? list : []).map(it => it ? (it.lineUnitPrice == null ? '-' : it.lineUnitPrice) + '/' + (it.actualWeightKg == null ? '-' : it.actualWeightKg) : 'x').join(' '); };
+            const _was = _pp(Array.isArray(_remoteO.invoiceItems) ? _remoteO.invoiceItems : (_remoteO.invoiceItems ? Object.values(_remoteO.invoiceItems) : []));
+            const _now = _pp(o.invoiceItems);
+            try {
+              const _copy = JSON.parse(JSON.stringify(o.invoiceItems));
+              _lastSaveTime = Date.now();
+              await Promise.race([
+                DB_REF.child('orders/' + _ik + '/invoiceItems').set(_copy),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('save timeout')), 6000))
+              ]);
+              const _chk = await Promise.race([
+                DB_REF.child('orders/' + _ik).once('value'),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('check timeout')), 4000))
+              ]);
+              const _cv = _chk && _chk.val();
+              if (!_cv || _cv.id !== orderId || _norm(_cv.invoiceItems) !== _norm(o.invoiceItems)) throw new Error('서버 값이 화면과 다름');
+              try { auditLogAdd('🛠 발행 전 단가·무게 서버 맞춤: ' + (o.orderNo || orderId) + ' · 서버 [' + _was + '] → 화면 [' + _now + '] (단가/kg)'); } catch(_){}
+            } catch (eSync) {
+              console.warn('[발행 전 서버 맞춤 실패]', eSync);
+              try { auditLogAdd('⛔ 발행 멈춤 · 단가·무게 서버 저장 확인 안 됨: ' + (o.orderNo || orderId) + ' · ' + (eSync && eSync.message)); } catch(_){}
+              alert('⛔ 화면의 단가·무게를 서버에 저장하지 못해 발행을 멈췄습니다.\n\n인터넷 연결을 확인하고 [발행]을 다시 눌러 주세요.\n(번호는 쓰이지 않았습니다)');
+              return;
+            }
+          }
         }
       }
     } catch(ePc) {
