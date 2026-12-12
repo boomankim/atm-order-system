@@ -2570,7 +2570,7 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 425;
+const APP_VERSION = 426;
 const APP_VERSION_DATE = '13/12';
 // ⭐ (2026-12-11 #423) 돈까스 3품목 · 거래처 주문에 ea(개수) 단위 · 계근은 kg · 금액은 계근 kg × kg 단가 · 재고는 계근 kg 만큼 돼지 등심에서
 //   ea 버튼은 관리자 → 품목 마스터의 [ea 단위 켜기] 스위치(settings/eaUnitOn)가 켜져야 보임 (예전 버전 PC 가 ea 를 박스로 보는 일 방지)
@@ -2578,6 +2578,24 @@ var ATM_EA_PRODUCTS = { 'p_ms5c6w6r_s46hb': 130, 'p_mubrxj9r_fmd8i': 110, 'p_mxg
 function _atmEaProduct(pid) { return !!(pid && ATM_EA_PRODUCTS[pid]); }
 function _atmEaOn() { try { return !!(DB && DB.settings && DB.settings.eaUnitOn); } catch (_) { return false; } }
 function _atmEaAllowed(pid) { return _atmEaProduct(pid) && _atmEaOn(); }
+// ⭐ (2026-12-12 #426) 돈까스 3품목은 박스 단위 없음 · kg · 팩 · (스위치 켜지면) EA
+//   이미 박스로 들어와 있는 줄은 계근·인보이스 화면에서 "박스" 로 그대로 보임 (새로 고를 땐 안 나옴)
+function _atmNoBox(pid) { return _atmEaProduct(pid); }
+function _atmDefaultUnitFor(pid) { return _atmNoBox(pid) ? '작업중량' : '박스'; }
+// 계근·인보이스 준비 화면 단위 선택 칸 option 들 (돈까스 3품목: 작업kg · 팩 · ea (+ 이미 박스인 줄만 박스))
+function _atmUnitOptionsHtml(it) {
+  const u = it && it.unit;
+  let list;
+  if (_atmNoBox(it && it.productId)) {
+    list = [['작업중량', '작업kg'], ['팩', '팩']];
+    if (u === 'ea' || _atmEaAllowed(it.productId)) list.push(['ea', 'ea']);
+    if (u === '박스') list.push(['박스', '박스']);
+  } else {
+    list = [['박스', '박스'], ['팩', '팩'], ['작업중량', '작업kg']];
+    if (u === 'ea' || _atmEaAllowed(it && it.productId)) list.push(['ea', 'ea']);
+  }
+  return list.map(function (x) { return '<option value="' + x[0] + '"' + (u === x[0] ? ' selected' : '') + '>' + x[1] + '</option>'; }).join('');
+}
 // (#425) ea 품목 정확한 이름 (품목 마스터에서 · 없으면 id)
 function _atmEaNames() { return Object.keys(ATM_EA_PRODUCTS).map(function(id){ const p = (DB && DB.products || []).find(function(x){ return x && x.id === id; }); return p ? p.name : id; }); }
 // 재고 차감에서 kg(계근) 로 셀 줄: 작업중량 · ea · (돈까스 3품목의) 팩
@@ -5372,9 +5390,9 @@ function renderProductsAdmin() {
   body.innerHTML = `
     <div class="card">
       <h3>품목 마스터 (총 ${DB.products.length}종) — 분류/브랜드까지 분리</h3>
-      <div style="margin:0 0 10px; padding:8px 12px; background:${_atmEaOn() ? '#E8F5E9' : '#FFF8E1'}; border:1px solid ${_atmEaOn() ? '#81C784' : '#F0D89A'}; border-radius:6px; font-size:13px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-        <span style="flex:1; min-width:240px;">🥩 <b>ea(개수)</b> 주문 단위: <b>${_atmEaOn() ? '켜짐 ✅' : '꺼짐'}</b><br><small style="color:var(--muted);">${_atmEaNames().map(n => escapeHtmlSimple(n)).join('<br>')}<br>— 켜면 이 품목만 거래처·사무실 주문 화면에 EA 버튼이 생깁니다</small></span>
-        <button class="btn sm ${_atmEaOn() ? 'secondary' : 'success'}" onclick="atmToggleEaUnit()">${_atmEaOn() ? 'ea 끄기' : 'ea 켜기'}</button>
+      <div style="margin:0 0 8px; padding:4px 10px; background:${_atmEaOn() ? '#E8F5E9' : '#FFF8E1'}; border:1px solid ${_atmEaOn() ? '#81C784' : '#F0D89A'}; border-radius:6px; font-size:12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <span style="flex:1; min-width:240px; line-height:1.4;">🥩 <b>ea(개수)</b> 단위: <b>${_atmEaOn() ? '켜짐 ✅' : '꺼짐'}</b> <small style="color:var(--muted);">· ${_atmEaNames().map(n => escapeHtmlSimple(n)).join(' · ')}</small></span>
+        <button class="btn sm ${_atmEaOn() ? 'secondary' : 'success'}" style="padding:2px 10px; font-size:12px;" onclick="atmToggleEaUnit()">${_atmEaOn() ? 'ea 끄기' : 'ea 켜기'}</button>
       </div>
       <div class="btn-row" style="margin-bottom:10px;">
         <button class="btn success" onclick="editProduct()">+ 품목 추가</button>
@@ -8373,8 +8391,11 @@ const NOU_UNITS = ['박스', '작업중량', '팩'];
 const NOU_UNIT_BTN = { '박스': 'BOX 박스', '작업중량': 'KG', '팩': 'PACK 팩', 'ea': 'EA 개' };
 const NOU_UNIT_SHORT = { '박스': '박스', '작업중량': 'kg', '팩': '팩', 'ea': 'ea' };
 // (#423) 품목별 단위 버튼 · 돈까스 3품목은 스위치가 켜져 있으면 EA 추가
-function _nouUnitsFor(pid) { return _atmEaAllowed(pid) ? NOU_UNITS.concat(['ea']) : NOU_UNITS; }
-function _nouUnitOk(pid, u) { return NOU_UNITS.indexOf(u) >= 0 || (u === 'ea' && _atmEaAllowed(pid)); }
+function _nouUnitsFor(pid) {
+  if (_atmNoBox(pid)) return ['작업중량', '팩'].concat(_atmEaAllowed(pid) ? ['ea'] : []);   // (#426) kg · 팩 · EA
+  return _atmEaAllowed(pid) ? NOU_UNITS.concat(['ea']) : NOU_UNITS;
+}
+function _nouUnitOk(pid, u) { return _nouUnitsFor(pid).indexOf(u) >= 0; }
 const NOU_FEE = /원밋|작업비|cutting fee|zero=>|발란스 수정|진공필름|vacumm|vacuum/i;   // 작업비 등 · 거래처에 안 보임
 const NOU_NUMITEM = /^\s*\d{5,}/;                                                        // 번호 품목 (16529 CHUCK EYE ROLL …) · 검색에서 숨김
 // (#418) 주문 품목이 아닌 것 8개 · 거래처 화면 어디에도 안 보임 (12/5 사용자 결정): 배송비 · 크레딧 적용 · BMK INVOICE · ATM · 유류비 · 물류비 · 스티커 2종
@@ -8442,7 +8463,7 @@ function _nouDefaultUnit(p, h) {
   const cut = (p && p.cut) || '';
   if (cut === '가공육' || cut === '가공품') return '팩';
   if (cut === '작업육') return '작업중량';
-  return '박스';
+  return _atmDefaultUnitFor(p && p.id);
 }
 // 이 거래처의 지난 주문 80건 → 품목별 횟수·단위·메모 / 가장 최근 주문 / 최근 60일 인기 품목
 function _nouBuildHistory(custId) {
@@ -8627,7 +8648,7 @@ window.nouAllLast = function () {
     if (!p || !p.active || _nouNotOrderable(p)) return;
     const q = _nouQty(it.quantity);
     if (q <= 0) return;
-    const u = _nouUnitOk(it.productId, it.unit) ? it.unit : '박스';
+    const u = _nouUnitOk(it.productId, it.unit) ? it.unit : _atmDefaultUnitFor(it.productId);
     _nouSetCart(it.productId, u, it.notes || '', q);
     st.units[_nouKey(it.productId, it.notes)] = u;
     n++;
@@ -8772,7 +8793,7 @@ function _nouRenderAll() {
         '<button type="button" onclick="nouAllLast()">🔁 전부 그대로 담기<small>Add all</small></button></div>';
       const seen = {};
       items.forEach(function (it) {
-        const u = _nouUnitOk(it.productId, it.unit) ? it.unit : '박스';
+        const u = _nouUnitOk(it.productId, it.unit) ? it.unit : _atmDefaultUnitFor(it.productId);
         const k = _nouKey(it.productId, it.notes) + '|' + u;
         if (seen[k]) return; seen[k] = 1;
         rows.push({ pid: it.productId, notes: normalizeFavNotes(it.notes || ''), unit: _nouRowUnit(it.productId, it.notes, u) });
@@ -8796,7 +8817,7 @@ function _nouRenderAll() {
     else h = '<div class="nou-hint" style="display:flex; align-items:center; gap:8px;"><span style="flex:1;">수량·단위·메모를 고치거나 ✕ 로 뺄 수 있습니다<br>Change qty, unit, note — or ✕ to remove</span><button type="button" class="nou-clear" onclick="nouClearCart()">모두 비우기<small>Clear</small></button></div>';
     CART.forEach(function (it, ci) {
       if (!it) return;
-      rows.push({ ci: ci, pid: it.productId, notes: it.notes || '', unit: _nouUnitOk(it.productId, it.unit) ? it.unit : '박스' });
+      rows.push({ ci: ci, pid: it.productId, notes: it.notes || '', unit: _nouUnitOk(it.productId, it.unit) ? it.unit : _atmDefaultUnitFor(it.productId) });
       h += _nouRowHtml(rows.length - 1, null);
     });
   }
@@ -9222,7 +9243,7 @@ function addToCart(prodId, notes) {
   const p = DB.products.find(x => x.id === prodId);
   if (!p) return;
   CART.push({
-    productId: prodId, unit: '박스', quantity: null, actualWeightKg: null,
+    productId: prodId, unit: _atmDefaultUnitFor(prodId), quantity: null, actualWeightKg: null,   // (#426)
     notes: (notes == null ? '' : String(notes))
   });
   // ⭐ (2026-08-10) B-2 방식: 담자마자 편집 모달 자동 오픈 → 수량 즉시 입력
@@ -9418,7 +9439,9 @@ window.openCartEditModal = function(idx) {
   const pBrand = p ? (p.brand || '') : '';
   // ⭐ (2026-09-05 밤작업#334) 박스도 0.5 단위 허용 (반박스 주문 지원)
   const qtyStep = item.unit === '작업중량' ? 0.1 : (item.unit === '박스' ? 0.5 : 1);
-  const allowedUnits = ['박스','팩','작업중량'].concat((_atmEaAllowed(item.productId) || item.unit === 'ea') ? ['ea'] : []);   // (#423)
+  const allowedUnits = _atmNoBox(item.productId)
+    ? ['작업중량','팩'].concat((_atmEaAllowed(item.productId) || item.unit === 'ea') ? ['ea'] : []).concat(item.unit === '박스' ? ['박스'] : [])   // (#426) 박스 없음
+    : ['박스','팩','작업중량'].concat((_atmEaAllowed(item.productId) || item.unit === 'ea') ? ['ea'] : []);   // (#423)
   const unitLong = { '박스':'박스/box', '팩':'팩/pack', '작업중량':'kg', 'ea':'ea/개수' };
   const qtyVal = (item.quantity == null || isNaN(item.quantity)) ? '' : item.quantity;
   // XSS 안전: escapeHtmlSimple (& · < · > · ") 통일
@@ -10895,10 +10918,7 @@ function viewWeigh(params) {
               + ` onchange="updateWeighOrderQty('${order.id}', ${i}, this.value)">`
               + ` <select style="padding:5px 3px;border:1px solid var(--line);border-radius:4px;font-size:11px;"`
               + ` onchange="updateWeighOrderUnit('${order.id}', ${i}, this.value)">`
-              + `<option value="박스"${it.unit==='박스'?' selected':''}>박스</option>`
-              + `<option value="팩"${it.unit==='팩'?' selected':''}>팩</option>`
-              + `<option value="작업중량"${it.unit==='작업중량'?' selected':''}>작업kg</option>`
-              + ((it.unit === 'ea' || _atmEaAllowed(it.productId)) ? `<option value="ea"${it.unit==='ea'?' selected':''}>ea</option>` : '')
+              + _atmUnitOptionsHtml(it)   // (#426)
               + `</select>`;
             // ⭐ (2026-08-22 B-2) 삭제된 품목 · 빨간 배경 + "삭제됨" 뱃지 로 명시 (숨기지 않음)
             const isDeleted = !p;
@@ -15627,10 +15647,7 @@ function renderPrepTbody(o) {
         + ' onchange="updatePrepQuantity(window._prepOid,' + i + ',this.value)">'
         + ' <select data-prep-key="u_' + i + '" style="padding:5px 3px;border:1px solid var(--line);border-radius:4px;font-size:11px;"'
         + ' onchange="updatePrepUnit(window._prepOid,' + i + ',this.value)">'
-        + '<option value="박스"' + (it.unit === '박스' ? ' selected' : '') + '>박스</option>'
-        + '<option value="팩"' + (it.unit === '팩' ? ' selected' : '') + '>팩</option>'
-        + '<option value="작업중량"' + (it.unit === '작업중량' ? ' selected' : '') + '>작업kg</option>'
-        + ((it.unit === 'ea' || _atmEaAllowed(it.productId)) ? '<option value="ea"' + (it.unit === 'ea' ? ' selected' : '') + '>ea</option>' : '')
+        + _atmUnitOptionsHtml(it)   // (#426)
         + '</select>';
     } else {
       orderDisplay = it.unit === '작업중량'
@@ -15794,7 +15811,7 @@ function addInvoiceItem(orderId, productId, note) {
   var customPForAdd = customerCustomPrice(custForAdd, productId, '');
   var initialPrice = (customPForAdd != null) ? customPForAdd : (p.priceKg || 0);
   o.invoiceItems.push({
-    productId: productId, unit: '박스', quantity: 1,
+    productId: productId, unit: _atmDefaultUnitFor(productId), quantity: 1,   // (#426)
     actualWeightKg: null, notes: '',
     lineUnitPrice: initialPrice,
     _source: 'added', _addNote: note || ''
