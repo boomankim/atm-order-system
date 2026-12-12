@@ -742,6 +742,7 @@ function _atmFlushLocalDB() {
   } catch (e) {}
 }
 function saveLocalDB() {
+  if (window._atmLight) return;   // (#422) 일부 데이터를 기기 사본으로 남기지 않음 (서버가 비었을 때 대비용 사본이 망가지지 않게)
   if (_atmSaveLocalTimer) return;
   _atmSaveLocalTimer = setTimeout(_atmFlushLocalDB, 1500);
 }
@@ -1524,6 +1525,10 @@ function saveInventoryDB(opLabel, opts) {
 }
 
 function saveDB() {
+  if (window._atmLight) {   // (#422) 가벼운 모드 = 데이터 일부만 있음 → 서버 전체 저장 절대 안 함
+    try { console.warn('[#422] 가벼운 모드 · 전체 저장(saveDB) 막음'); } catch(_){}
+    return;
+  }
   _lastSaveTime = Date.now();
   // ⭐ (2026-09-22 밤작업#349) Tab Lock · 보조 탭은 · Firebase 저장 금지
   if (window._atmTabLock && window._atmTabLock.isSecondary) {
@@ -2305,7 +2310,8 @@ window.pinSubmit = async function() {
     }
     // 새 PIN 저장
     DB.settings.staffPasswordHash = await hashPw(pin);
-    saveDB();
+    if (window._atmLight) { try { if (DB_REF) DB_REF.child('settings/staffPasswordHash').set(DB.settings.staffPasswordHash); } catch(_){} }   // (#422)
+    else saveDB();
     try { localStorage.setItem(STAFF_PIN_MIGRATED_KEY, '1'); } catch(_){}
     _resetStaffFail();
     _touchStaffActivity();
@@ -2410,6 +2416,21 @@ async function submitOfficeLogin() {
 // -------- Admin Auth (password gate for #admin) --------
 let ADMIN_UNLOCKED = false;
 try { ADMIN_UNLOCKED = sessionStorage.getItem('atm_admin_unlocked') === '1'; } catch(e){}
+
+// ⭐ (#422 · ⓪-3 2단계) 거래처 가벼운 모드
+//   로그인(직원·사무실·어드민) 안 된 기기 = 거래처 휴대폰 → 앱 열 때 서버 전체(약 12.5MB) 대신
+//   품목·회사·설정 + (코드 입력 화면이면 거래처 목록) + (거래처로 들어오면 그 거래처 1곳 · 그 거래처 주문만)
+//   직원 로그인 하는 순간 새로고침해서 지금처럼 전체를 받음
+//   이 모드 기기는 데이터 일부만 들고 있으므로 서버 전체/목록 통째 덮어쓰기 · 시작 정리 작업 · 자동 백업을 모두 막음
+window._atmLight = !(STAFF_UNLOCKED || OFFICE_UNLOCKED || ADMIN_UNLOCKED);
+window._atmLightCust = null;    // 가벼운 모드로 실제 받아 둔 거래처 (null = 거래처 목록 받음)
+function _atmLightToFull(why) {
+  if (window._atmLightReloading) return;
+  window._atmLightReloading = true;
+  try { const a = document.getElementById('app'); if (a) a.innerHTML = '<div style="text-align:center; padding:80px 20px; color:var(--muted);"><div style="font-size:48px;">🥩</div><div style="margin-top:12px; font-size:14px;">데이터 불러오는 중…</div></div>'; } catch(_){}
+  try { console.info('[#424] 다시 불러오기 · ' + (why || '')); } catch(_){}
+  setTimeout(function() { location.reload(); }, 50);
+}
 
 async function hashPw(pw) {
   try {
@@ -2549,8 +2570,17 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 422;
-const APP_VERSION_DATE = '11/12';
+const APP_VERSION = 424;
+const APP_VERSION_DATE = '13/12';
+// ⭐ (2026-12-11 #423) 돈까스 3품목 · 거래처 주문에 ea(개수) 단위 · 계근은 kg · 금액은 계근 kg × kg 단가 · 재고는 계근 kg 만큼 돼지 등심에서
+//   ea 버튼은 관리자 → 품목 마스터의 [ea 단위 켜기] 스위치(settings/eaUnitOn)가 켜져야 보임 (예전 버전 PC 가 ea 를 박스로 보는 일 방지)
+var ATM_EA_PRODUCTS = { 'p_ms5c6w6r_s46hb': 130, 'p_mubrxj9r_fmd8i': 110, 'p_mxgn4xi9_n9brr': 100 };   // 참고 무게 g (계산엔 안 씀)
+function _atmEaProduct(pid) { return !!(pid && ATM_EA_PRODUCTS[pid]); }
+function _atmEaOn() { try { return !!(DB && DB.settings && DB.settings.eaUnitOn); } catch (_) { return false; } }
+function _atmEaAllowed(pid) { return _atmEaProduct(pid) && _atmEaOn(); }
+// 재고 차감에서 kg(계근) 로 셀 줄: 작업중량 · ea · (돈까스 3품목의) 팩
+function _atmKgStock(it) { return !!it && (it.unit === '작업중량' || it.unit === 'ea' || (it.unit === '팩' && _atmEaProduct(it.productId))); }
+function _atmStockKg(it) { if (!it) return 0; if (it.actualWeightKg != null) return +it.actualWeightKg || 0; return it.unit === '작업중량' ? (+it.quantity || 0) : 0; }
 function _appVerBadge() {
   let latest = 0;
   try { latest = +((DB && DB.settings && DB.settings.appLatestVersion) || 0); } catch(_){}
@@ -2580,6 +2610,12 @@ function route() {
   // Customer mode entry: URL has &customer=1 → lock to that customer
   if (params.get('customer') === '1' && params.get('c')) {
     setCustomerMode(params.get('c'));
+  }
+
+  // (#422) 가벼운 모드: 직원 로그인 → 전체 데이터로 다시 불러오기 · 거래처가 바뀜(코드 입력·로그아웃) → 그 거래처 데이터로 다시 불러오기
+  if (window._atmLight) {
+    if (STAFF_UNLOCKED || OFFICE_UNLOCKED || ADMIN_UNLOCKED) { _atmLightToFull('직원 로그인'); return; }
+    if ((CUSTOMER_MODE || null) !== (window._atmLightCust || null) && window._atmLightBooted) { _atmLightToFull('거래처 ' + (CUSTOMER_MODE || '없음')); return; }
   }
 
   // Staff access control — 3-tier
@@ -5316,11 +5352,28 @@ async function changeStaffPassword() {
   route();
 }
 
+// ⭐ (2026-12-11 #423) ea 단위 스위치 · settings/eaUnitOn 한 칸만 저장
+window.atmToggleEaUnit = function() {
+  const on = !_atmEaOn();
+  if (on && !confirm('돈까스 3품목에 ea(개수) 단위를 켭니다.\n\n⚠ 먼저 사무실·창고 PC 가 모두 v423 이상인지 확인하세요.\n(예전 버전은 ea 를 박스로 보고 재고를 잘못 뺍니다)\n\n켤까요?')) return;
+  if (!on && !confirm('ea 단위를 끕니다.\n(이미 ea 로 들어온 주문은 그대로 처리됩니다)\n\n끌까요?')) return;
+  if (!DB.settings) DB.settings = {};
+  DB.settings.eaUnitOn = on;
+  try { saveLocalDB(); } catch(_){}
+  if (typeof DB_REF !== 'undefined' && DB_REF) { _lastSaveTime = Date.now(); DB_REF.child('settings/eaUnitOn').set(on).catch(function(e){ alert('저장 실패: ' + e.message); }); }
+  try { auditLogAdd('🥩 돈까스 ea 단위 ' + (on ? '켜기' : '끄기')); } catch(_){}
+  if (typeof showToast === 'function') showToast(on ? '✅ ea 단위 켜짐' : 'ea 단위 꺼짐');
+  renderProductsAdmin();
+};
 function renderProductsAdmin() {
   const body = document.getElementById('adminBody');
   body.innerHTML = `
     <div class="card">
       <h3>품목 마스터 (총 ${DB.products.length}종) — 분류/브랜드까지 분리</h3>
+      <div style="margin:0 0 10px; padding:8px 12px; background:${_atmEaOn() ? '#E8F5E9' : '#FFF8E1'}; border:1px solid ${_atmEaOn() ? '#81C784' : '#F0D89A'}; border-radius:6px; font-size:13px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <span style="flex:1; min-width:240px;">🥩 돈까스 3품목 <b>ea(개수)</b> 주문 단위: <b>${_atmEaOn() ? '켜짐 ✅' : '꺼짐'}</b><br><small style="color:var(--muted);">버터플라이 컷 · 돈까스용 절단 · 치즈용 절단 — 켜면 거래처·사무실 주문 화면에 EA 버튼이 생깁니다</small></span>
+        <button class="btn sm ${_atmEaOn() ? 'secondary' : 'success'}" onclick="atmToggleEaUnit()">${_atmEaOn() ? 'ea 끄기' : 'ea 켜기'}</button>
+      </div>
       <div class="btn-row" style="margin-bottom:10px;">
         <button class="btn success" onclick="editProduct()">+ 품목 추가</button>
         <input id="prodSearch" placeholder="검색 (품목/분류/브랜드)" style="flex:1; min-width:200px; padding:9px; border:1px solid var(--line); border-radius:6px;">
@@ -8315,8 +8368,11 @@ function officeCartDraftDismiss(k, updatedAt) {
 const NOU_CUSTOMERS = ['c_xero_meatworldeastw'];   // BMK (MEAT WORLD EASTWOOD)
 const NOU_OFF_KEY = 'atm_nou_off';
 const NOU_UNITS = ['박스', '작업중량', '팩'];
-const NOU_UNIT_BTN = { '박스': 'BOX 박스', '작업중량': 'KG', '팩': 'PACK 팩' };
-const NOU_UNIT_SHORT = { '박스': '박스', '작업중량': 'kg', '팩': '팩' };
+const NOU_UNIT_BTN = { '박스': 'BOX 박스', '작업중량': 'KG', '팩': 'PACK 팩', 'ea': 'EA 개' };
+const NOU_UNIT_SHORT = { '박스': '박스', '작업중량': 'kg', '팩': '팩', 'ea': 'ea' };
+// (#423) 품목별 단위 버튼 · 돈까스 3품목은 스위치가 켜져 있으면 EA 추가
+function _nouUnitsFor(pid) { return _atmEaAllowed(pid) ? NOU_UNITS.concat(['ea']) : NOU_UNITS; }
+function _nouUnitOk(pid, u) { return NOU_UNITS.indexOf(u) >= 0 || (u === 'ea' && _atmEaAllowed(pid)); }
 const NOU_FEE = /원밋|작업비|cutting fee|zero=>|발란스 수정|진공필름|vacumm|vacuum/i;   // 작업비 등 · 거래처에 안 보임
 const NOU_NUMITEM = /^\s*\d{5,}/;                                                        // 번호 품목 (16529 CHUCK EYE ROLL …) · 검색에서 숨김
 // (#418) 주문 품목이 아닌 것 8개 · 거래처 화면 어디에도 안 보임 (12/5 사용자 결정): 배송비 · 크레딧 적용 · BMK INVOICE · ATM · 유류비 · 물류비 · 스티커 2종
@@ -8379,7 +8435,7 @@ function _nouQty(v) { const n = parseFloat(v); return (isNaN(n) || n <= 0) ? 0 :
 function _nouOrderTime(o) { return String((o && (o.createdAt || o.orderDate)) || ''); }
 function _nouDefaultUnit(p, h) {
   let best = '', n = -1;
-  if (h) Object.keys(h.units).forEach(function (u) { if (NOU_UNITS.indexOf(u) >= 0 && h.units[u] > n) { n = h.units[u]; best = u; } });
+  if (h) Object.keys(h.units).forEach(function (u) { if (_nouUnitOk(p && p.id, u) && h.units[u] > n) { n = h.units[u]; best = u; } });
   if (best) return best;
   const cut = (p && p.cut) || '';
   if (cut === '가공육' || cut === '가공품') return '팩';
@@ -8468,7 +8524,7 @@ function _nouRowUnit(pid, notes, defUnit) {
   const st = window._nou, k = _nouKey(pid, notes);
   if (st.units[k]) return st.units[k];
   const inCart = CART.find(function (c) { return c && c.productId === pid && _nouSameNotes(c.notes, notes); });
-  if (inCart && NOU_UNITS.indexOf(inCart.unit) >= 0) return inCart.unit;
+  if (inCart && _nouUnitOk(pid, inCart.unit)) return inCart.unit;
   return defUnit || '박스';
 }
 function _nouMergeDup() {   // 같은 품목+단위+메모가 두 줄이면 한 줄로
@@ -8517,7 +8573,7 @@ window.nouStep = function (i, d) {
 };
 window.nouSetQty = function (i, v, el) {
   const r = window._nouRows[i]; if (!r) return;
-  const q = _nouQty(v);
+  const q = r.unit === 'ea' ? Math.round(_nouQty(v)) : _nouQty(v);   // (#423) ea = 개수 · 정수
   if (r.ci != null) {
     const it = CART[r.ci]; if (!it) return;
     if (q <= 0) { CART.splice(r.ci, 1); _nouSave(); _nouRenderAll(); return; }
@@ -8532,14 +8588,15 @@ window.nouSetQty = function (i, v, el) {
   _nouRenderCounts();   // 줄 전체를 다시 그리지 않음 (바로 옆 버튼을 누르는 중일 수 있음)
 };
 window.nouUnit = function (i, u) {
-  const r = window._nouRows[i]; if (!r || NOU_UNITS.indexOf(u) < 0) return;
+  const r = window._nouRows[i]; if (!r || !_nouUnitOk(r.pid, u)) return;
   if (r.ci != null) {
     const it = CART[r.ci]; if (!it) return;
     it.unit = u;
+    if (u === 'ea') it.quantity = Math.max(1, Math.round(+it.quantity || 0));   // (#423)
     window._nou.units[_nouKey(it.productId, it.notes)] = u;
   } else {
     const idx = _nouFind(r.pid, r.unit, r.notes);
-    if (idx >= 0) CART[idx].unit = u;    // 담긴 수량도 새 단위로 옮김
+    if (idx >= 0) { CART[idx].unit = u; if (u === 'ea') CART[idx].quantity = Math.max(1, Math.round(+CART[idx].quantity || 0)); }    // 담긴 수량도 새 단위로 옮김
     window._nou.units[_nouKey(r.pid, r.notes)] = u;
   }
   _nouMergeDup();
@@ -8568,7 +8625,7 @@ window.nouAllLast = function () {
     if (!p || !p.active || _nouNotOrderable(p)) return;
     const q = _nouQty(it.quantity);
     if (q <= 0) return;
-    const u = NOU_UNITS.indexOf(it.unit) >= 0 ? it.unit : '박스';
+    const u = _nouUnitOk(it.productId, it.unit) ? it.unit : '박스';
     _nouSetCart(it.productId, u, it.notes || '', q);
     st.units[_nouKey(it.productId, it.notes)] = u;
     n++;
@@ -8629,7 +8686,7 @@ function _nouRowHtml(i, opts) {
   let q = 0;
   if (r.ci != null) q = Number(CART[r.ci].quantity) || 0;
   else { const idx = _nouFind(r.pid, r.unit, r.notes); q = idx >= 0 ? (Number(CART[idx].quantity) || 0) : 0; }
-  const seg = NOU_UNITS.map(function (u) {
+  const seg = _nouUnitsFor(r.pid).map(function (u) {
     return '<button type="button" class="nou-useg' + (u === r.unit ? ' on' : '') + '" onclick="nouUnit(' + i + ',\'' + u + '\')">' + NOU_UNIT_BTN[u] + '</button>';
   }).join('');
   const sub = [];
@@ -8713,7 +8770,7 @@ function _nouRenderAll() {
         '<button type="button" onclick="nouAllLast()">🔁 전부 그대로 담기<small>Add all</small></button></div>';
       const seen = {};
       items.forEach(function (it) {
-        const u = NOU_UNITS.indexOf(it.unit) >= 0 ? it.unit : '박스';
+        const u = _nouUnitOk(it.productId, it.unit) ? it.unit : '박스';
         const k = _nouKey(it.productId, it.notes) + '|' + u;
         if (seen[k]) return; seen[k] = 1;
         rows.push({ pid: it.productId, notes: normalizeFavNotes(it.notes || ''), unit: _nouRowUnit(it.productId, it.notes, u) });
@@ -8737,7 +8794,7 @@ function _nouRenderAll() {
     else h = '<div class="nou-hint" style="display:flex; align-items:center; gap:8px;"><span style="flex:1;">수량·단위·메모를 고치거나 ✕ 로 뺄 수 있습니다<br>Change qty, unit, note — or ✕ to remove</span><button type="button" class="nou-clear" onclick="nouClearCart()">모두 비우기<small>Clear</small></button></div>';
     CART.forEach(function (it, ci) {
       if (!it) return;
-      rows.push({ ci: ci, pid: it.productId, notes: it.notes || '', unit: NOU_UNITS.indexOf(it.unit) >= 0 ? it.unit : '박스' });
+      rows.push({ ci: ci, pid: it.productId, notes: it.notes || '', unit: _nouUnitOk(it.productId, it.unit) ? it.unit : '박스' });
       h += _nouRowHtml(rows.length - 1, null);
     });
   }
@@ -9271,7 +9328,7 @@ function renderCart() {
   if (CART.length === 0) {
     div.innerHTML = `<div class="empty" style="padding:12px 8px; font-size:12px;"><div class="icon" style="font-size:22px;">🛒</div>아래에서 품목을 선택해 추가하세요.<br><small style="font-weight:400; opacity:0.7;">Select items below to add</small></div>`;
   } else {
-    const unitDisp = { '박스':'박스', '팩':'팩', '작업중량':'kg' };
+    const unitDisp = { '박스':'박스', '팩':'팩', '작업중량':'kg', 'ea':'ea' };
     div.innerHTML = CART.map((item, idx) => {
       const p = DB.products.find(x => x.id === item.productId);
       const pName = p ? p.name : '(품목없음)';
@@ -9359,8 +9416,8 @@ window.openCartEditModal = function(idx) {
   const pBrand = p ? (p.brand || '') : '';
   // ⭐ (2026-09-05 밤작업#334) 박스도 0.5 단위 허용 (반박스 주문 지원)
   const qtyStep = item.unit === '작업중량' ? 0.1 : (item.unit === '박스' ? 0.5 : 1);
-  const allowedUnits = ['박스','팩','작업중량'];
-  const unitLong = { '박스':'박스/box', '팩':'팩/pack', '작업중량':'kg' };
+  const allowedUnits = ['박스','팩','작업중량'].concat((_atmEaAllowed(item.productId) || item.unit === 'ea') ? ['ea'] : []);   // (#423)
+  const unitLong = { '박스':'박스/box', '팩':'팩/pack', '작업중량':'kg', 'ea':'ea/개수' };
   const qtyVal = (item.quantity == null || isNaN(item.quantity)) ? '' : item.quantity;
   // XSS 안전: escapeHtmlSimple (& · < · > · ") 통일
   const notesVal = escapeHtmlSimple(item.notes || '');
@@ -9441,6 +9498,7 @@ window.saveCartEdit = function() {
   const notesEl = document.getElementById('editCartNotes');
   const qty = parseFloat(qtyEl.value);
   if (isNaN(qty) || qty <= 0) { alert('수량을 입력하세요.'); qtyEl.focus(); return; }
+  if (unitEl.value === 'ea' && !Number.isInteger(qty)) { alert('ea 는 개수입니다 · 정수로 입력하세요.\nea = whole number'); qtyEl.focus(); return; }   // (#423)
   CART[idx].quantity = qty;
   CART[idx].unit = unitEl.value;
   CART[idx].notes = (notesEl.value || '').trim();
@@ -9456,6 +9514,7 @@ window.saveCartEdit = function() {
 function estWeight(item, p) {
   if (item.unit === '박스') return (item.quantity||0) * p.boxKg;
   if (item.unit === '팩') return (item.quantity||0) * p.packKg;
+  if (item.unit === 'ea') return 0;   // (#423) 개수 · 무게 모름
   return (item.quantity||0); // 작업중량
 }
 // 배송일 뱃지 표시 — 오늘/내일/지난날짜를 색상으로 강조
@@ -9532,7 +9591,7 @@ function viewOrderConfirm(params) {
 
   const todayDisplay = new Date().toLocaleDateString('ko-KR', {year:'numeric', month:'long', day:'numeric', weekday:'short'});
   const esc = s => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-  const unitShort = { '박스':'box', '팩':'pack', '작업중량':'kg' };
+  const unitShort = { '박스':'box', '팩':'pack', '작업중량':'kg', 'ea':'ea' };
 
   const rows = cartItems.map(item => {
     const p = DB.products.find(x => x.id === item.productId);
@@ -10837,6 +10896,7 @@ function viewWeigh(params) {
               + `<option value="박스"${it.unit==='박스'?' selected':''}>박스</option>`
               + `<option value="팩"${it.unit==='팩'?' selected':''}>팩</option>`
               + `<option value="작업중량"${it.unit==='작업중량'?' selected':''}>작업kg</option>`
+              + ((it.unit === 'ea' || _atmEaAllowed(it.productId)) ? `<option value="ea"${it.unit==='ea'?' selected':''}>ea</option>` : '')
               + `</select>`;
             // ⭐ (2026-08-22 B-2) 삭제된 품목 · 빨간 배경 + "삭제됨" 뱃지 로 명시 (숨기지 않음)
             const isDeleted = !p;
@@ -14725,6 +14785,7 @@ function unitEn(u) {
 function qtyUnitDisplay(q, u) {
   var n = Number(q);
   if (isNaN(n)) n = 0;
+  if (u === 'ea') return n + ' ea';   // (#423)
   var frac = !Number.isInteger(n);
   var sep = frac ? ' ' : '';
   return n + sep + unitEn(u);
@@ -15567,6 +15628,7 @@ function renderPrepTbody(o) {
         + '<option value="박스"' + (it.unit === '박스' ? ' selected' : '') + '>박스</option>'
         + '<option value="팩"' + (it.unit === '팩' ? ' selected' : '') + '>팩</option>'
         + '<option value="작업중량"' + (it.unit === '작업중량' ? ' selected' : '') + '>작업kg</option>'
+        + ((it.unit === 'ea' || _atmEaAllowed(it.productId)) ? '<option value="ea"' + (it.unit === 'ea' ? ' selected' : '') + '>ea</option>' : '')
         + '</select>';
     } else {
       orderDisplay = it.unit === '작업중량'
@@ -21020,7 +21082,7 @@ function _wmRawEntry(workedPid) {
 // 이 라인이 원료 rp 에서 빼는 박스 수 (박스 + 팩 환산 + kg 환산)
 function _wmLineBoxFor(it, rp) {
   let kg = 0, pack = 0, box = 0;
-  if (it.unit === '작업중량') kg = +(it.actualWeightKg != null ? it.actualWeightKg : it.quantity) || 0;
+  if (_atmKgStock(it)) kg = _atmStockKg(it);   // (#423) ea · 돈까스 팩도 계근 kg
   else if (it.unit === '팩') pack = +(it.quantity) || 0;
   else box = +(it.quantity) || 0;
   return box + inventoryPackToBox(pack, rp.cut) + inventoryBoxConvert(kg, rp.cut, rp.id);
@@ -21352,8 +21414,8 @@ function inventoryComputeTodaysOutgoing() {
       }
       if (!out[targetPid]) out[targetPid] = { boxQty: 0, packQty: 0, kgQty: 0, perOrder: [] };
       let boxQty = 0, packQty = 0, kgQty = 0;
-      if (it.unit === '작업중량') {
-        kgQty = +(it.actualWeightKg != null ? it.actualWeightKg : it.quantity) || 0;
+      if (_atmKgStock(it)) {   // (#423)
+        kgQty = _atmStockKg(it);
       } else if (it.unit === '팩') {
         packQty = +(it.quantity) || 0;
       } else {
@@ -21398,8 +21460,8 @@ function inventoryComputeUnmatchedWorkedMeat() {
       if (done) return;
       // 중량 계산 (kg 우선, 없으면 unit 기준으로 kg 유추 안 함 → 사장님이 확인)
       let kgUsed = 0;
-      if (it.unit === '작업중량') {
-        kgUsed = +(it.actualWeightKg != null ? it.actualWeightKg : it.quantity) || 0;
+      if (_atmKgStock(it)) {   // (#423)
+        kgUsed = _atmStockKg(it);
       } else if (it.unit === '박스') {
         // 박스는 실측중량이 있으면 사용, 아니면 0 (사장님 판단)
         kgUsed = +(it.actualWeightKg || 0);
@@ -21746,7 +21808,7 @@ function inventoryRenderReturns(days) {
       if (!it || it._status === 'cancelled') return;
       const qty = +(it.quantity) || 0;
       const wgt = +(it.actualWeightKg) || 0;
-      const isReturn = (it.unit === '작업중량') ? (wgt < -0.0001) : (qty < -0.0001);
+      const isReturn = _atmKgStock(it) ? (wgt < -0.0001) : (qty < -0.0001);   // (#423)
       if (!isReturn) return;
       const p = DB.products.find(x => x.id === it.productId);
       returns.push({
@@ -21808,7 +21870,7 @@ function inventoryRenderReturns(days) {
   const processedCount = returns.filter(r => r.processedAt).length;
   const pendingCount = returns.length - processedCount;
   const totalRefunded = returns.reduce((s, r) => {
-    if (r.unit === '작업중량') return s + Math.abs(r.weightKg);
+    if (r.unit === '작업중량' || r.unit === 'ea') return s + Math.abs(r.weightKg || 0);
     return s + Math.abs(r.qty);
   }, 0);
 
@@ -21824,8 +21886,8 @@ function inventoryRenderReturns(days) {
     const done = !!r.processedAt;
     const rowStyle = done ? 'background:#F5F5F5; color:#999;' : (r.source === 'credit' ? 'background:#FDECEA;' : '');
     const nameStyle = done ? 'text-decoration:line-through;' : '';
-    const qtyDisplay = r.unit === '작업중량'
-      ? Math.abs(r.weightKg).toFixed(2) + ' kg'
+    const qtyDisplay = (r.unit === '작업중량' || r.unit === 'ea')
+      ? Math.abs(r.weightKg || 0).toFixed(2) + ' kg'
       : Math.abs(r.qty) + ' ' + (r.unit === '팩' ? 'pack' : (r.unit === '박스' ? 'box' : r.unit));
     // ⭐ (2026-08-14) source 별로 processedKey 다르게 (invoice: orderId::idx, credit: cn::cnId::idx)
     const returnKey = r.source === 'credit' ? ('cn::' + r.creditId + '::' + r.itemIdx) : (r.orderId + '::' + r.itemIdx);
@@ -21878,7 +21940,7 @@ window.inventoryReceiveFromReturn = function(orderId, itemIdx, pid, absQty, unit
   // 반영할 박스 수 계산 (박스/팩/kg 단위별)
   let boxToAdd = 0;
   let display = '';
-  if (unit === '작업중량') {
+  if (unit === '작업중량' || unit === 'ea' || (unit === '팩' && _atmEaProduct(pid))) {   // (#423)
     boxToAdd = inventoryBoxConvert(+absWeightKg || 0, p.cut, p.id);
     display = (+absWeightKg).toFixed(2) + ' kg → ' + boxToAdd.toFixed(1) + ' 박스 (' + _boxKgLabel(p.id, p.cut) + ')';
   } else if (unit === '팩') {
@@ -21948,7 +22010,7 @@ window.inventoryReceiveFromReturnKey = function(returnKey, pid, absQty, unit, ab
   const p = DB.products.find(x => x.id === pid);
   if (!p) { alert('품목 정보를 찾을 수 없습니다.'); return; }
   let boxToAdd = 0, display = '';
-  if (unit === '작업중량') {
+  if (unit === '작업중량' || unit === 'ea' || (unit === '팩' && _atmEaProduct(pid))) {   // (#423)
     boxToAdd = inventoryBoxConvert(+absWeightKg || 0, p.cut, p.id);
     display = (+absWeightKg).toFixed(2) + ' kg → ' + boxToAdd.toFixed(1) + ' 박스 (' + _boxKgLabel(p.id, p.cut) + ')';
   } else if (unit === '팩') {
@@ -22599,6 +22661,8 @@ window.inventoryApplyStocktakeBulk = function() {
     if (raw === '') return;
     const v = parseFloat(raw);
     if (isNaN(v)) { bad.push(raw); return; }
+    // ⭐ (2026-12-11 #423) 가공육은 팩 단위 · 정수만
+    { const _pp = (DB.products || []).find(x => x && x.id === el.dataset.pid); if (_pp && inventoryUnitLabel(_pp.cut) === '팩' && Math.abs(v - Math.round(v)) > 1e-9) { bad.push(_pp.name + ' ' + raw + ' (가공육은 팩 · 정수만)'); return; } }
     changes.push({ pid: el.dataset.pid, value: Math.round(v * 10) / 10 });
   });
   if (changes.length === 0) { alert('입력된 실사값이 없습니다.\n센 품목에 박스(팩) 수를 입력하세요.'); return; }
@@ -23262,7 +23326,7 @@ function inventoryRenderOutgoing() {
             ${arr.map(row => {
               const perOrderTxt = row.perOrder.map(po => {
                 let tag;
-                if (po.unit === '작업중량') tag = `${po.kgQty}kg`;
+                if (po.unit === '작업중량' || (po.kgQty && !po.boxQty && !po.packQty)) tag = `${po.kgQty}kg` + (po.unit !== '작업중량' ? ` (${po.unit})` : '');
                 else if (po.unit === '팩') tag = `${po.packQty}팩`;
                 else tag = `${po.boxQty}박스`;
                 const done = deducted[po.orderId] ? ' <span style="color:var(--ok);">✓차감</span>' : '';
@@ -23425,7 +23489,7 @@ function _wmDeductOne(orderId, itemIdx, rawPid, rememberFlag) {
   if (!rawP || !INVENTORY_CATEGORIES.includes(rawP.cut)) return { ok:false, error: '원료가 재고 관리 대상이 아님' };
   // 중량 계산
   let addedKg = 0, addedPack = 0, addedBox = 0;
-  if (it.unit === '작업중량') addedKg = +(it.actualWeightKg != null ? it.actualWeightKg : it.quantity) || 0;
+  if (_atmKgStock(it)) addedKg = _atmStockKg(it);   // (#423)
   else if (it.unit === '팩') addedPack = +(it.quantity) || 0;
   else addedBox = +(it.quantity) || 0;
   const packBox = inventoryPackToBox(addedPack, rawP.cut);
@@ -23507,8 +23571,8 @@ window.inventoryAutoApplyOneOrder = function(orderId) {
       if (!tp || !INVENTORY_CATEGORIES.includes(tp.cut)) return;
 
       let addedKg = 0, addedPack = 0, addedBox = 0;
-      if (it.unit === '작업중량') {
-        addedKg = +(it.actualWeightKg != null ? it.actualWeightKg : it.quantity) || 0;
+      if (_atmKgStock(it)) {   // (#423) ea · 돈까스 팩도 계근 kg
+        addedKg = _atmStockKg(it);
         byProductKg[targetPid] = (byProductKg[targetPid] || 0) + addedKg;
       } else if (it.unit === '팩') {
         addedPack = +(it.quantity) || 0;
@@ -23661,8 +23725,8 @@ window.inventoryApplyAllToday = function() {
       if (!tp || !INVENTORY_CATEGORIES.includes(tp.cut)) return;
 
       let addedKg = 0, addedPack = 0, addedBox = 0;
-      if (it.unit === '작업중량') {
-        addedKg = +(it.actualWeightKg != null ? it.actualWeightKg : it.quantity) || 0;
+      if (_atmKgStock(it)) {   // (#423) ea · 돈까스 팩도 계근 kg
+        addedKg = _atmStockKg(it);
         byProductKg[targetPid] = (byProductKg[targetPid] || 0) + addedKg;
       } else if (it.unit === '팩') {
         addedPack = +(it.quantity) || 0;
@@ -23846,6 +23910,7 @@ window.inventoryAddReceiptBulk = function() {
     // 빈 행 (품목 · 수량 모두 없음) skip
     if (!pid && (!r.qty || String(r.qty).trim() === '')) return;
     if (!pid) { errs.push('행 ' + (i+1) + ': 품목 미선택'); return; }
+    if (pid && /[.,]/.test(String(r.qty || '')) && (function(){ const _pp = DB.products.find(function(x){ return x && x.id === pid; }); return _pp && inventoryUnitLabel(_pp.cut) === '팩'; })()) { errs.push('행 ' + (i+1) + ': 가공육은 팩 단위 · 정수만 (' + r.qty + ')'); return; }   // (#423)
     if (isNaN(qty) || qty <= 0) { errs.push('행 ' + (i+1) + ': 수량 · 1 이상의 정수'); return; }
     valid.push({ pid: pid, qty: qty, reason: String(r.reason || '').trim() });
   });
@@ -23990,6 +24055,7 @@ window.inventoryAddOutboundBulk = function() {
     const reason = String(r.reason || '').trim();
     if (!pid && (!r.qty || String(r.qty).trim() === '')) return;
     if (!pid) { errs.push('행 ' + (i+1) + ': 품목 미선택'); return; }
+    if (pid && /[.,]/.test(String(r.qty || '')) && (function(){ const _pp = DB.products.find(function(x){ return x && x.id === pid; }); return _pp && inventoryUnitLabel(_pp.cut) === '팩'; })()) { errs.push('행 ' + (i+1) + ': 가공육은 팩 단위 · 정수만 (' + r.qty + ')'); return; }   // (#423)
     if (isNaN(qty) || qty <= 0) { errs.push('행 ' + (i+1) + ': 수량 · 1 이상의 정수'); return; }
     valid.push({ pid: pid, qty: qty, reason: reason });
   });
@@ -24485,6 +24551,10 @@ function initApp(data) {
   if (!DB.inventory) DB.inventory = { lastResetDate:'', byProduct:{}, deductedOrders:{}, workedMeatDeductions:{} };
   if (!DB.inventory.workedMeatDeductions) DB.inventory.workedMeatDeductions = {};
   if (!DB.workedMeatMap) DB.workedMeatMap = {};   // ⭐ (2026-07-07) 작업육 → 원료 매핑 학습
+  if (window._atmLight) {
+    // (#422) 가벼운 모드 · 정리·이전 작업은 전체 데이터를 가진 직원 기기가 함 · 여기선 화면용 즐겨찾기 변환만 (저장은 id 로 1곳)
+    try { migrateFavoritePairs(); } catch(_){}
+  } else {
   migrateProducts();
   migrateFavoritePairs();
   cleanupCustomPriceKeys();   // ⭐ (2026-07-09) "" 키 자동 청소 — Firebase 저장 실패 원인 근절
@@ -24492,10 +24562,11 @@ function initApp(data) {
   cleanupGhostOrders();   // ⭐ (2026-08-28 밤작업D) 유령 주문 자동 청소 — 부분 저장 실패 잔재 제거
   try { setTimeout(function(){ if (typeof _integrityBannerCheck === 'function') _integrityBannerCheck(); }, 4000); } catch(_){}   // ⭐ (밤작업#387)
   try { setTimeout(function(){ _appVersionAnnounce(); }, 3000); } catch(_){}   // ⭐ (#392) 버전 표시
+  }
   // ⭐ (2026-09-02 밤작업#331) 학습맵 키 마이그레이션 · normKey 강화 후 · 기존 키도 재정규화
   //   목적: "week 35" 같은 매주 바뀌는 숫자 제거 · 기존 학습도 새 로직 하에서 즉시 유효
   //   1회성 · settings._bankMapMigrated_v1 플래그로 재실행 방지
-  try {
+  if (!window._atmLight) try {
     if (DB.settings && !DB.settings._bankMapMigrated_v1) {
       migrateBankSenderMapKeys();
       DB.settings._bankMapMigrated_v1 = true;
@@ -24503,7 +24574,7 @@ function initApp(data) {
     }
   } catch(e) { console.warn('bankSenderMap 마이그레이션 실패:', e); }
   // ⭐ (2026-09-01 밤작업#326) 오늘 사고 · 감사로그 영구 기록 (한 번만 실행)
-  try {
+  if (!window._atmLight) try {
     if (!DB.settings._incident_20260901_invoiceDupLogged) {
       DB.settings._incident_20260901_invoiceDupLogged = true;
       saveDB();
@@ -24517,7 +24588,9 @@ function initApp(data) {
       );
     }
   } catch(e) { console.warn('사고 기록 실패:', e); }
+  if (window._atmLight) window._atmLightBooted = true;   // (#422)
   route();
+  if (window._atmLight) return;   // (#422) 가벼운 모드 · 자동 백업 안 함 (일부 데이터)
   // 자동 백업: 1) 앱 열림 트리거 (태블릿/핸드폰용), 2) 30분마다 스케줄 트리거 (PC용)
   setTimeout(() => checkAutoBackup({ onOpen: true }), 3000); // 3초 후 — 폴더 권한·DB 로드 안정화 대기
   if (!window._autoBackupTimer) {
@@ -24543,6 +24616,7 @@ async function _atmBackupDirSilent() {
 
 async function checkAutoBackup(opts) {
   opts = opts || {};
+  if (window._atmLight) return;   // (#422)
   try {
     const settings = (DB && DB.settings) || {};
     const enabled = settings.autoBackupEnabled !== false; // 기본 ON
@@ -24807,6 +24881,102 @@ async function autoSaveInvoice(orderId) {
 }
 
 
+// ⭐ (#422) 거래처 가벼운 모드 · 데이터 받기
+//   품목 · 회사 · 설정 : 그대로 (실시간)
+//   거래처 : 코드 입력 전 = 목록 전체(상호 찾기용) · 거래처로 들어온 뒤 = 그 1곳만 (id 인덱스)
+//   주문 : 거래처로 들어온 뒤 그 거래처 주문만 (customerId 인덱스) · 들어오기 전엔 없음
+//   나머지(재고·입금·크레딧·감사 기록·문자 기록 …) : 받지 않음
+function _atmLightPathOf(ref) {
+  try {
+    let t = String(ref && ref.toString ? ref.toString() : '');
+    if (t.indexOf('fake://') === 0) t = t.slice(7);
+    else t = t.replace(/^[a-z]+:\/\/[^\/]+\/?/i, '');
+    try { t = decodeURIComponent(t); } catch(_){}
+    return t.replace(/^\/+|\/+$/g, '');
+  } catch(_) { return ''; }
+}
+function _atmLightGuardRefs() {
+  // 안전망: 이 기기는 데이터 일부만 있음 → 서버 전체·목록 통째 덮어쓰기/지우기를 막음 (어느 코드에서 불러도)
+  try {
+    const proto = Object.getPrototypeOf(DB_REF);
+    if (!proto || proto._atmLightGuarded) return;
+    const _set = proto.set, _upd = proto.update, _rem = proto.remove;
+    const isWhole = function(p) {
+      if (p === 'atm_db' || p === '') return true;
+      const m = /^atm_db\/([^\/]+)$/.exec(p);
+      return !!m;   // atm_db/<목록> 통째
+    };
+    const block = function(kind, p) {
+      try { console.error('[#422] 가벼운 모드 · ' + kind + ' 막음: ' + p); } catch(_){}
+      window._atmLightBlocked = (window._atmLightBlocked || 0) + 1;
+      return Promise.resolve();
+    };
+    proto.set = function(v) {
+      if (window._atmLight) { const p = _atmLightPathOf(this); if (isWhole(p) && !/^atm_db\/(orderSubmitLocks|productsVersion|productNameVersion)$/.test(p)) return block('set', p); }
+      return _set.apply(this, arguments);
+    };
+    proto.remove = function() {
+      if (window._atmLight) { const p = _atmLightPathOf(this); if (isWhole(p)) return block('remove', p); }
+      return _rem.apply(this, arguments);
+    };
+    proto.update = function(obj) {
+      if (window._atmLight) {
+        const p = _atmLightPathOf(this);
+        if ((p === 'atm_db' || p === '') && obj && typeof obj === 'object' && Object.keys(obj).some(function(k) { return k.indexOf('/') < 0; })) return block('update(목록 통째)', p);
+      }
+      return _upd.apply(this, arguments);
+    };
+    proto._atmLightGuarded = true;
+  } catch (e) { console.warn('[#422] 안전망 설치 실패:', e); }
+}
+function _atmLightArr(v) {
+  if (Array.isArray(v)) return v.filter(function(x) { return !!x; });
+  if (v && typeof v === 'object') return Object.keys(v).filter(function(k) { return v[k]; }).sort(function(a, b) { return (+a) - (+b); }).map(function(k) { return v[k]; });
+  return [];
+}
+function _atmStartLight() {
+  _atmLightGuardRefs();
+  const cust = CUSTOMER_MODE || null;
+  window._atmLightCust = cust;
+  const st = {}; const got = {};
+  const need = ['products', 'company', 'settings', 'customers'].concat(cust ? ['orders'] : []);
+  let booted = false;
+  const tryBoot = function() {
+    if (booted) return;
+    if (!need.every(function(k) { return got[k]; })) return;
+    booted = true;
+    window._atmLastValueAt = Date.now();
+    const data = { products: st.products, company: st.company, settings: st.settings, customers: st.customers, orders: st.orders || [] };
+    initApp(data);
+  };
+  const apply = function(k, v) {
+    window._atmLastValueAt = Date.now();
+    if (!booted) { st[k] = v; got[k] = true; tryBoot(); return; }
+    // 받은 뒤 바뀐 것: 화면은 그대로 두고 메모리만 조용히 (지금 정책과 같음)
+    try {
+      if (k === 'products' || k === 'customers' || k === 'orders') {
+        if (k === 'orders' && Array.isArray(DB.orders)) {
+          // 방금 이 기기가 보낸 주문이 서버 목록에 아직 없으면 잠깐 유지
+          const ids = {}; v.forEach(function(o) { if (o && o.id) ids[o.id] = 1; });
+          DB.orders.forEach(function(o) { if (o && o.id && !ids[o.id] && o.createdAt && (Date.now() - Date.parse(o.createdAt)) < 60000) v.push(o); });
+        }
+        const _tmp = {}; _tmp[k] = v;
+        try { _coerceArrayFields(_tmp); } catch(_){}   // 받은 뒤 바뀐 것도 처음 받을 때와 같은 정리 (깨진 품목 목록 방어)
+        DB[k] = _tmp[k];
+      } else DB[k] = v || DB[k];
+    } catch(_){}
+  };
+  DB_REF.child('products').on('value', function(s) { apply('products', _atmLightArr(s.val())); });
+  DB_REF.child('company').on('value', function(s) { apply('company', s.val() || seed().company); });
+  DB_REF.child('settings').on('value', function(s) { apply('settings', s.val() || seed().settings); });
+  if (cust) {
+    DB_REF.child('customers').orderByChild('id').equalTo(cust).on('value', function(s) { apply('customers', _atmLightArr(s.val())); });
+    DB_REF.child('orders').orderByChild('customerId').equalTo(cust).on('value', function(s) { apply('orders', _atmLightArr(s.val())); });
+  } else {
+    DB_REF.child('customers').on('value', function(s) { apply('customers', _atmLightArr(s.val())); });
+  }
+}
+
 if (FIREBASE_READY && DB_REF) {
   // 로딩 화면 표시 후 Firebase 데이터 수신 대기
   document.getElementById('app').innerHTML = `
@@ -24899,7 +25069,8 @@ if (FIREBASE_READY && DB_REF) {
   // 버그 수정 (2026-06-12): isSelf 윈도우 3초 → 8초. 트랜잭션 서버 round-trip 이
   // 느린 네트워크에서 3초를 넘기면 자기 저장도 외부 업데이트로 오인됨.
   const SELF_WRITE_WINDOW_MS = 8000;
-  DB_REF.on('value', snapshot => {
+  if (window._atmLight) _atmStartLight();   // (#422) 거래처 가벼운 모드
+  else DB_REF.on('value', snapshot => {
     window._atmLastValueAt = Date.now();   // (#401) 재연결 후 최신 내용 도착 확인용
     const isSelf = (Date.now() - _lastSaveTime) < SELF_WRITE_WINDOW_MS;
     const data = snapshot.val();
