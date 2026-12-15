@@ -22,6 +22,7 @@
   ===================================================================== -->
 <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-auth-compat.js"></script>
 <style>
 :root{
   --bg:#F2F4F6; --card:#FFFFFF; --ink:#191F28; --ink2:#4E5968; --muted:#8B95A1; --line:#EEF0F2;
@@ -332,7 +333,7 @@ input.meta{padding:11px;border:none;background:var(--bg);border-radius:12px;}
 <script>
 /* ============================ 설정/상수 ============================ */
 // 앱 버전 — 수정해서 배포할 때마다 여기 한 곳만 올리면 화면 상단에 표시됨
-const APP_VER = 'v2.7 (2026-10-21)';
+const APP_VER = 'v2.8 (2026-12-15)';
 document.addEventListener('DOMContentLoaded', ()=>{ const el=document.getElementById('appVer'); if(el) el.textContent=APP_VER; });
 const firebaseConfig = {
   apiKey:            "AIzaSyCsrsbrCeWyc9AU5en8vP9NkSwYN3xwNAA",
@@ -351,6 +352,53 @@ try {
   REF_ATM = firebase.database().ref('atm_db');
   REF_DANGA = firebase.database().ref('danga_db');
 } catch(e){ console.error('Firebase init 실패', e); }
+
+// ⭐ (2026-12-15) 보안 잠금 1단계 · 익명 로그인 (데이터베이스 출입증) — 오더 시스템 v427 과 같은 방식
+//   출입증을 먼저 받고 → 서버 데이터 읽기 시작 · 늦거나 실패해도 8초 뒤엔 지금처럼 시작 (1단계는 규칙 안 바꿈)
+window._atmAuth = { state: 'wait', uid: null, err: null, ms: null };
+function _atmAuthStart() {
+  return new Promise(function(res) {
+    const t0 = Date.now(); let done = false;
+    const fin = function(st) { if (done) return; done = true; window._atmAuth.state = st; window._atmAuth.ms = Date.now() - t0; res(st); };
+    if (typeof firebase === 'undefined' || typeof firebase.auth !== 'function' || !firebase.apps || !firebase.apps.length) { window._atmAuth.err = 'no-auth-sdk'; fin('none'); return; }
+    setTimeout(function() { fin('timeout'); }, 8000);
+    try {
+      firebase.auth().onAuthStateChanged(function(u) {
+        if (u) { window._atmAuth.uid = u.uid; if (done && window._atmAuth.state !== 'ok') window._atmAuth.state = 'ok-late'; fin('ok'); return; }
+        firebase.auth().signInAnonymously().catch(function(e) { window._atmAuth.err = String((e && (e.code || e.message)) || 'fail'); fin('fail'); });
+      });
+    } catch (e) { window._atmAuth.err = String((e && e.message) || e); fin('fail'); }
+  });
+}
+window._atmAuthReady = Promise.resolve('none');
+// 출석부 (잠그기 전 확인용) · atm_auth_check/<앱>/<기기>
+function _atmAuthCheckIn(app, ver) {
+  try {
+    if (typeof firebase === 'undefined' || !firebase.apps || !firebase.apps.length) return;
+    const a = window._atmAuth || {};
+    let tag = null, name = null;
+    try { tag = localStorage.getItem('atm_device_tag'); name = localStorage.getItem('atm_device_name'); } catch(_){}
+    if (!tag) { try { tag = localStorage.getItem('atm_auth_dev'); if (!tag) { tag = 'DEV-' + Math.random().toString(36).slice(2, 7).toUpperCase(); localStorage.setItem('atm_auth_dev', tag); } } catch(_) { tag = 'unknown'; } }
+    const rec = { app: app, v: String(ver), auth: String(a.state || ''), ms: (a.ms == null ? null : a.ms), err: a.err || null, uid: a.uid || null,
+      name: name || null, ua: String((navigator && navigator.userAgent) || '').slice(0, 120), at: new Date().toISOString() };
+    firebase.database().ref('atm_auth_check/' + app + '/' + String(tag).replace(/[.#$\[\]\/]/g, '_')).set(rec).catch(function(){});
+  } catch(_){}
+}
+// 서버가 접속을 거절했을 때 · 저장 멈춤(옛 내용으로 덮어쓰기 방지) + 눌러서 새로고침 안내
+function _atmPermDenied(err) {
+  try {
+    console.warn('[잠금] 데이터 접속 거절:', err && (err.code || err.message));
+    window._atmBlockSave = true;
+    if (document.getElementById('atmPermBanner')) return;
+    const b = document.createElement('div');
+    b.id = 'atmPermBanner';
+    b.style.cssText = 'position:fixed; left:50%; top:12px; transform:translateX(-50%); z-index:99999; background:#C62828; color:#fff; padding:10px 16px; border-radius:12px; font-weight:800; font-size:14px; box-shadow:0 4px 14px rgba(0,0,0,.3); cursor:pointer; text-align:center;';
+    b.innerHTML = '⚠ 서버 연결이 끊겼습니다 — 눌러서 새로고침<br><span style="font-weight:600; font-size:12px;">Connection lost — tap to reload</span>';
+    b.onclick = function() { location.reload(); };
+    (document.body || document.documentElement).appendChild(b);
+  } catch(_){}
+}
+if (REF_DANGA) window._atmAuthReady = _atmAuthStart();
 
 /* 기본 매입처 시드 */
 const SEED_SUPPLIERS = {
@@ -492,6 +540,8 @@ function loadAll(){
   if(!Object.keys(SUPPLIERS).length) SUPPLIERS = JSON.parse(JSON.stringify(SEED_SUPPLIERS));
   buildMasterIndex(); renderSuppliers();
   if(!REF_DANGA){ setConn(false,'오프라인(캐시)'); return; }
+  window._atmAuthReady.then(function(){   // (2026-12-15) 출입증 받은 뒤 서버 연결
+  setTimeout(function(){ _atmAuthCheckIn('danga', APP_VER); }, 3000);
   // 품목마스터 — 읽기 전용 구독
   REF_ATM.child('products').on('value', snap=>{
     const v = snap.val();
@@ -500,11 +550,11 @@ function loadAll(){
     buildMasterIndex(); saveCache();
     $('#masterInfo').textContent = '오더 시스템 품목 ' + MASTER.length + '개 연결됨 (읽기 전용)';
     setConn(true, '연결됨');
-  }, err=>{ console.warn(err); setConn(false,'연결 실패(캐시)'); });
+  }, err=>{ console.warn(err); setConn(false,'연결 실패(캐시)'); _atmPermDenied(err); });
   // 별칭 사전
   REF_DANGA.child('aliasDict').on('value', snap=>{
     ALIAS = snap.val()||{}; saveCache(); renderLearn(); renderAliases();
-  });
+  }, _atmPermDenied);
   // 매입처
   REF_DANGA.child('suppliers').on('value', snap=>{
     const v = snap.val();
@@ -512,15 +562,16 @@ function loadAll(){
     else { SUPPLIERS = JSON.parse(JSON.stringify(SEED_SUPPLIERS));
            REF_DANGA.child('suppliers').set(SUPPLIERS); }
     saveCache(); renderSuppliers();
-  });
+  }, _atmPermDenied);
   // 인보이스 (최근 400건)
   REF_DANGA.child('invoices').limitToLast(400).on('value', snap=>{
     INVOICES = snap.val()||{}; renderHistory(); renderPrices(); renderLearn();
-  });
+  }, _atmPermDenied);
   REF_DANGA.child('pendingReceipts').on('value', snap=>{
     const v=snap.val()||{}; PENDING_COUNT = Object.values(v).filter(r=>r && !r.consumed).length;
     const el=$('#pendingCount'); if(el) el.textContent = '현재 입고 대기 ' + PENDING_COUNT + '건';
-  });
+  }, _atmPermDenied);
+  });   // (2026-12-15) 출입증 대기 끝
 }
 
 /* ============================ OCR (Tesseract / pdf.js — 필요할 때만 로드) ============================ */

@@ -9,6 +9,7 @@
 <!-- Firebase 9 compat (동일 CDN, ATM_Order_System.html 과 동일) -->
 <script src="https://www.gstatic.com/firebasejs/9.6.10/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.6.10/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.6.10/firebase-auth-compat.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 
@@ -596,6 +597,53 @@ if (FIREBASE_READY) {
   } catch(e) { console.error('Firebase init failed:', e); }
 }
 
+// ⭐ (2026-12-15) 보안 잠금 1단계 · 익명 로그인 (데이터베이스 출입증) — 오더 시스템 v427 과 같은 방식
+//   출입증을 먼저 받고 → 서버 데이터 읽기 시작 · 늦거나 실패해도 8초 뒤엔 지금처럼 시작 (1단계는 규칙 안 바꿈)
+window._atmAuth = { state: 'wait', uid: null, err: null, ms: null };
+function _atmAuthStart() {
+  return new Promise(function(res) {
+    const t0 = Date.now(); let done = false;
+    const fin = function(st) { if (done) return; done = true; window._atmAuth.state = st; window._atmAuth.ms = Date.now() - t0; res(st); };
+    if (typeof firebase === 'undefined' || typeof firebase.auth !== 'function' || !firebase.apps || !firebase.apps.length) { window._atmAuth.err = 'no-auth-sdk'; fin('none'); return; }
+    setTimeout(function() { fin('timeout'); }, 8000);
+    try {
+      firebase.auth().onAuthStateChanged(function(u) {
+        if (u) { window._atmAuth.uid = u.uid; if (done && window._atmAuth.state !== 'ok') window._atmAuth.state = 'ok-late'; fin('ok'); return; }
+        firebase.auth().signInAnonymously().catch(function(e) { window._atmAuth.err = String((e && (e.code || e.message)) || 'fail'); fin('fail'); });
+      });
+    } catch (e) { window._atmAuth.err = String((e && e.message) || e); fin('fail'); }
+  });
+}
+window._atmAuthReady = Promise.resolve('none');
+// 출석부 (잠그기 전 확인용) · atm_auth_check/<앱>/<기기>
+function _atmAuthCheckIn(app, ver) {
+  try {
+    if (typeof firebase === 'undefined' || !firebase.apps || !firebase.apps.length) return;
+    const a = window._atmAuth || {};
+    let tag = null, name = null;
+    try { tag = localStorage.getItem('atm_device_tag'); name = localStorage.getItem('atm_device_name'); } catch(_){}
+    if (!tag) { try { tag = localStorage.getItem('atm_auth_dev'); if (!tag) { tag = 'DEV-' + Math.random().toString(36).slice(2, 7).toUpperCase(); localStorage.setItem('atm_auth_dev', tag); } } catch(_) { tag = 'unknown'; } }
+    const rec = { app: app, v: String(ver), auth: String(a.state || ''), ms: (a.ms == null ? null : a.ms), err: a.err || null, uid: a.uid || null,
+      name: name || null, ua: String((navigator && navigator.userAgent) || '').slice(0, 120), at: new Date().toISOString() };
+    firebase.database().ref('atm_auth_check/' + app + '/' + String(tag).replace(/[.#$\[\]\/]/g, '_')).set(rec).catch(function(){});
+  } catch(_){}
+}
+// 서버가 접속을 거절했을 때 · 저장 멈춤(옛 내용으로 덮어쓰기 방지) + 눌러서 새로고침 안내
+function _atmPermDenied(err) {
+  try {
+    console.warn('[잠금] 데이터 접속 거절:', err && (err.code || err.message));
+    window._atmBlockSave = true;
+    if (document.getElementById('atmPermBanner')) return;
+    const b = document.createElement('div');
+    b.id = 'atmPermBanner';
+    b.style.cssText = 'position:fixed; left:50%; top:12px; transform:translateX(-50%); z-index:99999; background:#C62828; color:#fff; padding:10px 16px; border-radius:12px; font-weight:800; font-size:14px; box-shadow:0 4px 14px rgba(0,0,0,.3); cursor:pointer; text-align:center;';
+    b.innerHTML = '⚠ 서버 연결이 끊겼습니다 — 눌러서 새로고침<br><span style="font-weight:600; font-size:12px;">Connection lost — tap to reload</span>';
+    b.onclick = function() { location.reload(); };
+    (document.body || document.documentElement).appendChild(b);
+  } catch(_){}
+}
+if (DB_REF) window._atmAuthReady = _atmAuthStart();
+
 // =========== 상태 ===========
 let store = null;   // 위 구조
 
@@ -798,6 +846,7 @@ function saveLocal(){
 }
 function saveFirebase(){
   if (!DB_REF) return;
+  if (window._atmBlockSave) { console.warn('[잠금] 서버 접속 거절 상태 · 서버 저장 건너뜀 (이 기기에만 저장)'); return; }
   try {
     _lastSaveTime = Date.now();
     DB_REF.set(store, function(err){
@@ -837,7 +886,7 @@ function subscribeFirebase(){
         setTimeout(function(){ if(b) b.classList.remove('show'); }, 8000);
       }
     }
-  });
+  }, _atmPermDenied);
 }
 
 
@@ -2624,6 +2673,7 @@ async function init(){
     // 최초 실행 - Firebase에서 시도
     if (DB_REF) {
       try {
+        await window._atmAuthReady;   // (2026-12-15) 출입증 먼저
         const snap = await DB_REF.once('value');
         const remote = snap.val();
         if (remote && remote.vendors) {
@@ -2634,6 +2684,7 @@ async function init(){
         }
       } catch(e) {
         console.warn('Firebase 초기 로드 실패:', e);
+        if (e && /permission/i.test(String(e.code || e.message))) _atmPermDenied(e);
         store = makeSeedStore();
         saveLocal();
       }
@@ -2650,7 +2701,7 @@ async function init(){
 
   // Firebase 실시간 구독
   if (DB_REF) {
-    subscribeFirebase();
+    window._atmAuthReady.then(function(){ subscribeFirebase(); setTimeout(function(){ _atmAuthCheckIn('journal', '2026-12-15'); }, 3000); });   // (2026-12-15) 출입증 받은 뒤
   }
 
   _folderHandle = null;

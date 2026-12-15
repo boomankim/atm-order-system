@@ -58,6 +58,7 @@
 <!-- Firebase SDK (compat v9) -->
 <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-auth-compat.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 <style>
@@ -654,6 +655,62 @@ if (FIREBASE_READY) {
     firebase.initializeApp(firebaseConfig);
     DB_REF = firebase.database().ref('atm_db');
   } catch(e) { console.error('Firebase init failed:', e); }
+}
+
+// ⭐ (2026-12-14 #427) 보안 잠금 1단계 · 익명 로그인 (데이터베이스 출입증)
+//   앱이 열리면 출입증을 먼저 받고 → 데이터 읽기 시작 (잠금 후에도 거절되지 않게)
+//   출입증이 늦거나 실패해도 8초 뒤에는 지금처럼 그냥 시작 (1단계는 서버 규칙을 안 바꿈)
+window._atmAuth = { state: 'wait', uid: null, err: null, ms: null };
+window._atmAuthReady = new Promise(function(res) {
+  const t0 = Date.now();
+  let done = false;
+  const fin = function(st) { if (done) return; done = true; window._atmAuth.state = st; window._atmAuth.ms = Date.now() - t0; res(st); };
+  if (!FIREBASE_READY || typeof firebase === 'undefined' || typeof firebase.auth !== 'function') { window._atmAuth.err = 'no-auth-sdk'; fin('none'); return; }
+  setTimeout(function() { fin('timeout'); }, 8000);
+  try {
+    firebase.auth().onAuthStateChanged(function(u) {
+      if (u) {
+        window._atmAuth.uid = u.uid;
+        if (done && window._atmAuth.state !== 'ok') { window._atmAuth.state = 'ok-late'; try { _atmAuthCheckIn(); } catch(_){} }
+        fin('ok');
+        return;
+      }
+      firebase.auth().signInAnonymously().catch(function(e) { window._atmAuth.err = String((e && (e.code || e.message)) || 'fail'); fin('fail'); });
+    });
+  } catch (e) { window._atmAuth.err = String((e && e.message) || e); fin('fail'); }
+});
+function _atmAfterAuth(fn) {
+  window._atmAuthReady.then(function() {
+    try { fn(); } catch (e) { console.error('[#427] 시작 오류:', e); }
+    setTimeout(function() { try { _atmAuthCheckIn(); } catch(_){} }, 5000);
+  });
+}
+// 출석부: 이 기기가 새 버전 + 출입증 받았는지 서버에 기록 (잠그기 전 확인용 · atm_db 밖이라 다른 기기 화면에 영향 없음)
+function _atmAuthCheckIn() {
+  if (!FIREBASE_READY || typeof firebase === 'undefined') return;
+  const a = window._atmAuth || {};
+  const cm = (typeof CUSTOMER_MODE !== 'undefined' && CUSTOMER_MODE) ? String(CUSTOMER_MODE) : null;
+  let tag = 'unknown', name = null;
+  try { tag = _deviceTag() || 'unknown'; } catch(_){}
+  try { name = _deviceName() || null; } catch(_){}
+  const rec = { app: 'order', v: APP_VERSION, auth: String(a.state || ''), ms: (a.ms == null ? null : a.ms), err: a.err || null, uid: a.uid || null,
+    mode: cm ? 'customer' : 'staff', cust: cm, name: name,
+    ua: String((navigator && navigator.userAgent) || '').slice(0, 120), at: new Date().toISOString() };
+  firebase.database().ref('atm_auth_check/order/' + String(tag).replace(/[.#$\[\]\/]/g, '_')).set(rec).catch(function(){});
+}
+// 서버가 접속을 거절했을 때 (잠금 후 옛 출입증·출입증 없음) · 눌러서 새로고침
+function _atmPermDenied(err) {
+  try {
+    console.warn('[#427] 데이터 접속 거절:', err && (err.code || err.message));
+    window._atmPermDeniedAt = Date.now();
+    if (document.getElementById('atmPermBanner')) return;
+    const b = document.createElement('div');
+    b.id = 'atmPermBanner';
+    b.style.cssText = 'position:fixed; left:50%; top:12px; transform:translateX(-50%); z-index:99999; background:#C62828; color:#fff; padding:10px 16px; border-radius:12px; font-weight:800; font-size:14px; box-shadow:0 4px 14px rgba(0,0,0,.3); cursor:pointer; text-align:center;';
+    b.innerHTML = '⚠ 서버 연결이 끊겼습니다 — 눌러서 새로고침<br><span style="font-weight:600; font-size:12px;">Connection lost — tap to reload</span>';
+    b.onclick = function() { location.reload(); };
+    (document.body || document.documentElement).appendChild(b);
+  } catch(_){}
 }
 
 // -------- localStorage helpers (cache / fallback) --------
@@ -2570,8 +2627,8 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 426;
-const APP_VERSION_DATE = '13/12';
+const APP_VERSION = 427;
+const APP_VERSION_DATE = '15/12';
 // ⭐ (2026-12-11 #423) 돈까스 3품목 · 거래처 주문에 ea(개수) 단위 · 계근은 kg · 금액은 계근 kg × kg 단가 · 재고는 계근 kg 만큼 돼지 등심에서
 //   ea 버튼은 관리자 → 품목 마스터의 [ea 단위 켜기] 스위치(settings/eaUnitOn)가 켜져야 보임 (예전 버전 PC 가 ea 를 박스로 보는 일 방지)
 var ATM_EA_PRODUCTS = { 'p_ms5c6w6r_s46hb': 130, 'p_mubrxj9r_fmd8i': 110, 'p_mxgn4xi9_n9brr': 100 };   // 참고 무게 g (계산엔 안 씀)
@@ -8306,7 +8363,7 @@ function _atmCartDraftListenStart() {
     firebase.database().ref(ATM_CART_DRAFT_PATH).on('value', function(s) {
       window._atmCartDrafts = s.val() || {};
       try { renderOfficeCartDrafts(); } catch(_){}
-    });
+    }, _atmPermDenied);
   } catch (e) { _atmCartDraftListen = false; console.warn('[#402] 작성 중 목록 연결 실패:', e); }
 }
 function _atmAgo(ms) {
@@ -10126,6 +10183,7 @@ async function submitOrder(custId, deliveryDateISO) {
     //   'office'   = 사무실 직원이 카톡 주문 등을 대리 입력 → SMS 발송 안 함
     //   CUSTOMER_MODE 가 지금 주문하는 거래처와 일치할 때만 'customer' (stale 세션 방어)
     orderSource: (CUSTOMER_MODE && String(CUSTOMER_MODE) === String(custId)) ? 'customer' : 'office',
+    appVer: APP_VERSION,   // (#427) 어느 버전 앱에서 들어온 주문인지 (잠금 전 거래처 폰 확인용)
   };
   DB.orders.push(order);
 
@@ -24985,14 +25043,14 @@ function _atmStartLight() {
       } else DB[k] = v || DB[k];
     } catch(_){}
   };
-  DB_REF.child('products').on('value', function(s) { apply('products', _atmLightArr(s.val())); });
-  DB_REF.child('company').on('value', function(s) { apply('company', s.val() || seed().company); });
-  DB_REF.child('settings').on('value', function(s) { apply('settings', s.val() || seed().settings); });
+  DB_REF.child('products').on('value', function(s) { apply('products', _atmLightArr(s.val())); }, _atmPermDenied);
+  DB_REF.child('company').on('value', function(s) { apply('company', s.val() || seed().company); }, _atmPermDenied);
+  DB_REF.child('settings').on('value', function(s) { apply('settings', s.val() || seed().settings); }, _atmPermDenied);
   if (cust) {
-    DB_REF.child('customers').orderByChild('id').equalTo(cust).on('value', function(s) { apply('customers', _atmLightArr(s.val())); });
-    DB_REF.child('orders').orderByChild('customerId').equalTo(cust).on('value', function(s) { apply('orders', _atmLightArr(s.val())); });
+    DB_REF.child('customers').orderByChild('id').equalTo(cust).on('value', function(s) { apply('customers', _atmLightArr(s.val())); }, _atmPermDenied);
+    DB_REF.child('orders').orderByChild('customerId').equalTo(cust).on('value', function(s) { apply('orders', _atmLightArr(s.val())); }, _atmPermDenied);
   } else {
-    DB_REF.child('customers').on('value', function(s) { apply('customers', _atmLightArr(s.val())); });
+    DB_REF.child('customers').on('value', function(s) { apply('customers', _atmLightArr(s.val())); }, _atmPermDenied);
   }
 }
 
@@ -25088,6 +25146,7 @@ if (FIREBASE_READY && DB_REF) {
   // 버그 수정 (2026-06-12): isSelf 윈도우 3초 → 8초. 트랜잭션 서버 round-trip 이
   // 느린 네트워크에서 3초를 넘기면 자기 저장도 외부 업데이트로 오인됨.
   const SELF_WRITE_WINDOW_MS = 8000;
+  _atmAfterAuth(function() {   // (#427) 출입증 받은 뒤 시작
   if (window._atmLight) _atmStartLight();   // (#422) 거래처 가벼운 모드
   else DB_REF.on('value', snapshot => {
     window._atmLastValueAt = Date.now();   // (#401) 재연결 후 최신 내용 도착 확인용
@@ -25113,7 +25172,8 @@ if (FIREBASE_READY && DB_REF) {
       window._atmDeferredRemote = data;
       _atmScheduleDeferred(Math.max(200, SELF_WRITE_WINDOW_MS - (Date.now() - _lastSaveTime) + 100));
     }
-  });
+  }, _atmPermDenied);
+  });   // (#427) _atmAfterAuth 끝
 
   // 미뤄 둔 최신 변경 반영 · 자기 저장 8초 · 발행/백업 중 · 입력 중이면 계속 미룸 (#392 · #395)
   function _atmScheduleDeferred(ms) {
