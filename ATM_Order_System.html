@@ -1703,7 +1703,7 @@ async function _atmWriteOrderFieldsById(orderId, fields, label) {
   for (let t = 0; t <= _ATM_GW_TRIES; t++) {
     const f = await _ordersFindOne('id', orderId);
     if (!f || !Number.isFinite(f.idx)) {
-      if (t > 0 && t < _ATM_GW_TRIES) { await new Promise(function(r) { setTimeout(r, _atmGwDelay(t)); }); continue; }   // 칸 바뀐 직후 잠깐 못 찾을 수 있음 → 다시
+      if (t < _ATM_GW_TRIES) { await new Promise(function(r) { setTimeout(r, _atmGwDelay(t)); }); continue; }   // 칸 바뀐 직후 잠깐 못 찾을 수 있음 → 다시
       try { auditLogAdd('❌ 저장 취소: [' + label + '] 서버에 주문 없음 · id=' + orderId); } catch(_){}
       return 'missing';
     }
@@ -1779,7 +1779,8 @@ function _saveByIdSafe(entityType, entityId, mutator, opLabel, _attempt) {
     }
     if (serverIdx < 0 || !Number.isFinite(serverIdx)) {
       // (#428) 칸 바뀜으로 다시 찾는 중이면 잠깐 뒤 한 번 더
-      if (_attempt > 0 && _attempt < _ATM_GW_TRIES) { setTimeout(function() { _saveByIdSafe(entityType, entityId, mutator, opLabel, _attempt + 1); }, _atmGwDelay(_attempt)); return; }
+      // (#428) 다른 PC 삭제 도중엔 잠깐 못 찾을 수 있음 → 바로 포기하지 않고 다시 찾기 (정말 없으면 약 11초 뒤 취소)
+      if (_attempt < _ATM_GW_TRIES) { setTimeout(function() { _saveByIdSafe(entityType, entityId, mutator, opLabel, _attempt + 1); }, _atmGwDelay(_attempt)); return; }
       console.error('❌ [' + opLabel + '] 서버에 entity ' + entityId + ' 없음, 저장 취소');
       // ⭐ (2026-08-28 밤작업F) 이번 사고 (201607) 근본 원인 · 서버에 entity 없어서 저장 조용히 취소
       //   특히 orders 인 경우 · 심각 · 사용자 알림
@@ -2741,8 +2742,8 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 428;
-const APP_VERSION_DATE = '17/12';
+const APP_VERSION = 429;
+const APP_VERSION_DATE = '18/12';
 // ⭐ (2026-12-11 #423) 돈까스 3품목 · 거래처 주문에 ea(개수) 단위 · 계근은 kg · 금액은 계근 kg × kg 단가 · 재고는 계근 kg 만큼 돼지 등심에서
 //   ea 버튼은 관리자 → 품목 마스터의 [ea 단위 켜기] 스위치(settings/eaUnitOn)가 켜져야 보임 (예전 버전 PC 가 ea 를 박스로 보는 일 방지)
 var ATM_EA_PRODUCTS = { 'p_ms5c6w6r_s46hb': 130, 'p_mubrxj9r_fmd8i': 110, 'p_mxgn4xi9_n9brr': 100 };   // 참고 무게 g (계산엔 안 씀)
