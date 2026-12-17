@@ -1652,8 +1652,102 @@ function saveDB() {
 // 내부 헬퍼: 서버에서 entity ID 로 실제 인덱스를 찾고, mutator 로 update payload 생성 후 저장.
 // mutator(serverIdx) → { 'orders/47/status': 'invoiced', ... } 형태의 update 객체 반환
 const _SAVE_BY_ID_INDEXED = ['orders', 'customers', 'payments', 'creditNotes'];   // (#416) 규칙에 id 인덱스 있는 곳
-function _saveByIdSafe(entityType, entityId, mutator, opLabel) {
+// ⭐ (2026-12-17 #428) 칸 밀림 보호
+//   사고: 그집고기 5622 인보이스 칸에 고기마을 5621 품목 저장 (12/16 · 발행 중 주문 삭제 3건과 겹침)
+//   원인: ① id 로 칸 번호 찾기 → ② 그 칸에 쓰기 · ①② 사이에 다른 PC 가 삭제하면 뒤 주문이 한 칸씩 당겨져 옆 주문에 써짐
+//   대책: 쓰기 직전 그 칸의 id 를 트랜잭션 안에서 확인 · 다르면 쓰지 않고 다시 찾음
+function _atmSetPath(obj, parts, val) {
+  let o = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const p = parts[i];
+    if (o[p] === null || o[p] === undefined || typeof o[p] !== 'object') o[p] = {};
+    o = o[p];
+  }
+  const last = parts[parts.length - 1];
+  if (val === null) { if (Array.isArray(o)) o[last] = null; else delete o[last]; }
+  else o[last] = val;
+}
+async function _atmGuardedWrite(entityType, idx, entityId, update) {
+  if (typeof DB_REF === 'undefined' || !DB_REF) return 'nodb';
+  const prefix = entityType + '/' + idx;
+  const keys = Object.keys(update || {});
+  if (!keys.length) return 'ok';
+  if (!entityId || !keys.every(function(k) { return k === prefix || k.indexOf(prefix + '/') === 0; })) return 'badpath';
+  const vals = {};
+  keys.forEach(function(k) { const v = update[k]; vals[k] = (v === undefined || v === null) ? null : JSON.stringify(v); });
+  let moved = false;
+  _lastSaveTime = Date.now();
+  const r = await DB_REF.child(prefix).transaction(function(cur) {
+    moved = false;
+    if (cur === null) return cur;                                   // 캐시 없음 → 서버 값으로 다시 호출됨
+    if (!cur || typeof cur !== 'object' || cur.id !== entityId) { moved = true; return; }   // 칸이 바뀜 → 쓰지 않음
+    let out = cur;
+    keys.forEach(function(k) {
+      const rel = k.slice(prefix.length + 1);
+      const v = vals[k] === null ? null : JSON.parse(vals[k]);
+      if (!rel) out = v; else _atmSetPath(out, rel.split('/'), v);
+    });
+    return out;
+  }, null, false);
+  _lastSaveTime = Date.now();
+  if (moved || !r || !r.committed) return 'moved';
+  const sv = r.snapshot && r.snapshot.val();
+  if (!sv || sv.id !== entityId) return 'moved';
+  return 'ok';
+}
+// 칸이 바뀌면 다시 찾기 · 최대 6번 · 0.3 → 0.6 → 1.2 → 2 → 3 → 4초 (삭제 소식이 이 PC 에 늦게 와도 기다림 · 합계 약 11초)
+const _ATM_GW_TRIES = 6;
+function _atmGwDelay(n) { return [300, 600, 1200, 2000, 3000, 4000][Math.min(n, 5)]; }
+// 주문 1건을 id 로 찾아 필드 저장 (칸 밀림 보호 · 최대 6번 다시 찾기)
+async function _atmWriteOrderFieldsById(orderId, fields, label) {
+  for (let t = 0; t <= _ATM_GW_TRIES; t++) {
+    const f = await _ordersFindOne('id', orderId);
+    if (!f || !Number.isFinite(f.idx)) {
+      if (t > 0 && t < _ATM_GW_TRIES) { await new Promise(function(r) { setTimeout(r, _atmGwDelay(t)); }); continue; }   // 칸 바뀐 직후 잠깐 못 찾을 수 있음 → 다시
+      try { auditLogAdd('❌ 저장 취소: [' + label + '] 서버에 주문 없음 · id=' + orderId); } catch(_){}
+      return 'missing';
+    }
+    const up = {};
+    Object.keys(fields).forEach(function(k) { up['orders/' + f.idx + '/' + k] = fields[k]; });
+    const res = await _atmGuardedWrite('orders', f.idx, orderId, up);
+    if (res === 'ok') {
+      if (t > 0) { try { auditLogAdd('🛡️ 칸 바뀜 감지 → 다시 찾아 저장함: [' + label + '] ' + ((f.o && f.o.orderNo) || orderId)); } catch(_){} }
+      return 'ok';
+    }
+    if (res !== 'moved') return res;
+    await new Promise(function(r) { setTimeout(r, _atmGwDelay(t)); });
+  }
+  try { auditLogAdd('❌ 저장 취소 (칸이 계속 바뀜): [' + label + '] id=' + orderId); } catch(_){}
+  return 'moved';
+}
+// 목록 끝 빈 칸에 1건 붙이기 (크레딧 노트 등 · 다른 기기와 같은 칸 덮어쓰기 방지)
+async function _atmAppendToList(listName, obj) {
+  if (typeof DB_REF === 'undefined' || !DB_REF || !obj) return { ok: false };
+  const ls = await DB_REF.child(listName).orderByKey().limitToLast(1).once('value');
+  const lv = ls.val();
+  let n = 0;
+  if (Array.isArray(lv)) n = lv.length;
+  else if (lv && typeof lv === 'object') {
+    const ks = Object.keys(lv).filter(function(k) { return /^\d+$/.test(k); }).map(Number);
+    if (ks.length) n = Math.max.apply(null, ks) + 1;
+  }
+  const body = JSON.parse(JSON.stringify(obj));
+  for (let t = 0; t < 40; t++) {
+    _lastSaveTime = Date.now();
+    const r = await DB_REF.child(listName + '/' + n).transaction(function(cur) {
+      if (cur === null || cur === undefined) return body;
+      if (cur && cur.id === body.id) return;   // 이미 들어감
+      return;
+    }, null, false);
+    const sv = r && r.snapshot && r.snapshot.val();
+    if (sv && sv.id === body.id) { _lastSaveTime = Date.now(); return { ok: true, idx: n }; }
+    n++;
+  }
+  return { ok: false };
+}
+function _saveByIdSafe(entityType, entityId, mutator, opLabel, _attempt) {
   if (!DB_REF) return;
+  _attempt = _attempt || 0;
   _lastSaveTime = Date.now();
   // (#416) 먼저 인덱스로 그 1건만 · 못 찾으면 예전처럼 전체 받아서 확인
   const _fetch = (_SAVE_BY_ID_INDEXED.indexOf(entityType) >= 0 && entityId)
@@ -1684,6 +1778,8 @@ function _saveByIdSafe(entityType, entityId, mutator, opLabel) {
       });
     }
     if (serverIdx < 0 || !Number.isFinite(serverIdx)) {
+      // (#428) 칸 바뀜으로 다시 찾는 중이면 잠깐 뒤 한 번 더
+      if (_attempt > 0 && _attempt < _ATM_GW_TRIES) { setTimeout(function() { _saveByIdSafe(entityType, entityId, mutator, opLabel, _attempt + 1); }, _atmGwDelay(_attempt)); return; }
       console.error('❌ [' + opLabel + '] 서버에 entity ' + entityId + ' 없음, 저장 취소');
       // ⭐ (2026-08-28 밤작업F) 이번 사고 (201607) 근본 원인 · 서버에 entity 없어서 저장 조용히 취소
       //   특히 orders 인 경우 · 심각 · 사용자 알림
@@ -1695,7 +1791,25 @@ function _saveByIdSafe(entityType, entityId, mutator, opLabel) {
     }
     const update = mutator(serverIdx, serverList);
     if (!update || Object.keys(update).length === 0) return;
-    DB_REF.update(update).catch(e => {
+    // (#428) 쓰기 직전 그 칸이 이 id 인지 확인하고 씀
+    return _atmGuardedWrite(entityType, serverIdx, entityId, update).then(res => {
+      if (res === 'ok') {
+        if (_attempt > 0) { try { auditLogAdd('🛡️ 칸 바뀜 감지 → 다시 찾아 저장함: [' + opLabel + '] ' + entityType + ' id=' + entityId); } catch(_){} }
+        return;
+      }
+      if (res === 'moved') {
+        if (_attempt < _ATM_GW_TRIES) {
+          setTimeout(function() { _saveByIdSafe(entityType, entityId, mutator, opLabel, _attempt + 1); }, _atmGwDelay(_attempt));
+          return;
+        }
+        try { auditLogAdd('❌ 저장 취소 (칸이 계속 바뀜): [' + opLabel + '] ' + entityType + ' id=' + entityId); } catch(_){}
+        if (entityType === 'orders' && typeof showToast === 'function') showToast('⚠ 서버 저장 실패 · [' + opLabel + '] · 새로고침 후 다시 저장해 주세요', 8000);
+        return;
+      }
+      // badpath (예상 밖 경로) → 예전 방식
+      try { auditLogAdd('⚠ 보호 없이 저장 (경로 확인 불가): [' + opLabel + '] ' + Object.keys(update).join(',').slice(0, 200)); } catch(_){}
+      return DB_REF.update(update);
+    }).catch(e => {
       console.error('❌ [' + opLabel + '] Firebase update 실패:', e);
       // ⭐ (2026-08-28 밤작업F) update 실패 · 감사로그 · 이 로그가 있어야 · 나중에 원인 추적 가능
       try { auditLogAdd('❌ Firebase update 실패: [' + opLabel + '] ' + entityType + ' id=' + entityId + ' · ' + (e && e.message || '(원인불명)')); } catch(_){}
@@ -2627,8 +2741,8 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 427;
-const APP_VERSION_DATE = '15/12';
+const APP_VERSION = 428;
+const APP_VERSION_DATE = '17/12';
 // ⭐ (2026-12-11 #423) 돈까스 3품목 · 거래처 주문에 ea(개수) 단위 · 계근은 kg · 금액은 계근 kg × kg 단가 · 재고는 계근 kg 만큼 돼지 등심에서
 //   ea 버튼은 관리자 → 품목 마스터의 [ea 단위 켜기] 스위치(settings/eaUnitOn)가 켜져야 보임 (예전 버전 PC 가 ea 를 박스로 보는 일 방지)
 var ATM_EA_PRODUCTS = { 'p_ms5c6w6r_s46hb': 130, 'p_mubrxj9r_fmd8i': 110, 'p_mxgn4xi9_n9brr': 100 };   // 참고 무게 g (계산엔 안 씀)
@@ -5823,7 +5937,7 @@ function editProduct(id) {
     </div>
     <div class="grid-2">
       <div class="field"><label>분류</label>
-        <select id="m_cut"
+        <select id="m_cut" onchange="var w=document.getElementById('m_ppb_wrap'); if(w) w.style.display=(this.value==='가공육'?'':'none');"
                 onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('m_brand').focus();}">
           ${CUT_ORDER.map(c=>`<option value="${c}" ${c===p.cut?'selected':''}>${cutLabel(c)}</option>`).join('')}
         </select>
@@ -5839,6 +5953,11 @@ function editProduct(id) {
              onfocus="this.select()"
              onblur="this.value=parseFloat(this.value||0).toFixed(2)"
              onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();${_saveCall};}">
+    </div>
+    <div class="field" id="m_ppb_wrap" style="${p.cut==='가공육'?'':'display:none;'}"><label>1박스 = 몇 팩 <small style="color:var(--muted); font-weight:400;">(가공육 재고용 · 박스 줄이 들어오면 이만큼 팩 재고에서 뺌 · 비우면 박스 그대로)</small></label>
+      <input id="m_ppb" type="number" step="1" min="0" value="${_atmPacksPerBox(p.id) || ''}" placeholder="예: 18"
+             onfocus="this.select()"
+             onkeydown="if(event.key==='Enter'){event.preventDefault();${_saveCall};}">
     </div>
     <div class="field"><label><input type="checkbox" id="m_active" ${p.active?'checked':''}> 활성</label></div>
     <div class="btn-row">
@@ -5859,6 +5978,23 @@ function saveProduct(id, isNew) {
     priceKg: parseFloat(val('m_price'))||0, active: document.getElementById('m_active').checked
   };
   if (!obj.name) return alert('품목명을 입력하세요.');
+  // (#428) 가공육 1박스 = 팩 수 · inventory/packsPerBox/<id> 한 칸만 저장
+  try {
+    const _ppbEl = document.getElementById('m_ppb');
+    if (_ppbEl) {
+      const _raw = String(_ppbEl.value || '').trim();
+      const _n = _raw === '' ? 0 : Math.round(+_raw);
+      if (_raw !== '' && !(_n > 0)) return alert('1박스 = 몇 팩 칸에는 1 이상의 숫자를 넣거나 비워 두세요.');
+      const _old = _atmPacksPerBox(id);
+      if (_n !== _old) {
+        if (!DB.inventory) DB.inventory = { lastResetDate:'', byProduct:{}, deductedOrders:{}, workedMeatDeductions:{} };
+        if (!DB.inventory.packsPerBox || typeof DB.inventory.packsPerBox !== 'object') DB.inventory.packsPerBox = {};
+        if (_n > 0) DB.inventory.packsPerBox[id] = _n; else delete DB.inventory.packsPerBox[id];
+        if (typeof DB_REF !== 'undefined' && DB_REF) { _lastSaveTime = Date.now(); DB_REF.child('inventory/packsPerBox/' + id).set(_n > 0 ? _n : null).catch(function(e){ console.warn('packsPerBox save failed:', e); }); }
+        try { auditLogAdd('📦 1박스=팩 수 변경: ' + obj.name + ' · ' + (_old || '없음') + ' → ' + (_n || '없음')); } catch(_){}
+      }
+    }
+  } catch (ePpb) { console.warn('packsPerBox:', ePpb); }
   if (isNew === 'true' || isNew === true) {
     DB.products.push(obj);
     // Phase 2 동시성: 트랜잭션으로 안전하게 신규 품목 추가
@@ -12078,8 +12214,7 @@ window.submitQuickCredit = async function() {
   try {
     if (typeof DB_REF !== 'undefined' && DB_REF) {
       _lastSaveTime = Date.now();
-      const idx = DB.creditNotes.length - 1;
-      DB_REF.child('creditNotes/' + idx).set(cn);
+      _atmAppendToList('creditNotes', cn).then(function(r) { if (!r || !r.ok) { try { auditLogAdd('❌ 크레딧 노트 서버 저장 실패: CN' + cn.creditNo); } catch(_){} } }).catch(function(e) { console.warn('creditNote append failed:', e); });   // (#428) 빈 칸에만 붙이기
       DB_REF.child('settings/invoiceNoNext').set(DB.settings.invoiceNoNext);
     }
   } catch(e) { console.warn('quick credit save failed:', e); }
@@ -16383,7 +16518,7 @@ async function _issueInvoiceInner(orderId) {
               const _copy = JSON.parse(JSON.stringify(o.invoiceItems));
               _lastSaveTime = Date.now();
               await Promise.race([
-                DB_REF.child('orders/' + _ik + '/invoiceItems').set(_copy),
+                _atmGuardedWrite('orders', _ik, orderId, { ['orders/' + _ik + '/invoiceItems']: _copy }).then(function(res) { if (res !== 'ok') throw new Error('주문 칸이 바뀜 (' + res + ') · 다시 발행해 주세요'); }),
                 new Promise((_, rej) => setTimeout(() => rej(new Error('save timeout')), 6000))
               ]);
               const _chk = await Promise.race([
@@ -16964,21 +17099,10 @@ window.batchMarkDelivered = function() {
     if (!DB_REF) return true;
     _lastSaveTime = Date.now();
     try {
-      // (#416) 주문마다 1건씩 번호 확인 (orders 전체 받기 없음)
-      const idxMap = {};
-      const _found = await Promise.all(targets.map(o => _ordersFindOne('id', o.id).catch(() => null)));
-      _found.forEach((f, i) => { if (f && Number.isFinite(f.idx)) idxMap[targets[i].id] = f.idx; });
-      const update = {};
-      targets.forEach(function(o) {
-        const idx = idxMap[o.id];
-        if (idx == null || !Number.isFinite(idx)) return;
-        update['orders/' + idx + '/status'] = 'delivered';
-        update['orders/' + idx + '/deliveredAt'] = now;
-      });
-      if (Object.keys(update).length > 0) {
-        _lastSaveTime = Date.now();
-        await DB_REF.update(update);
-      }
+      // (#428) 주문마다 id 확인하며 저장 (칸 밀림 보호)
+      _lastSaveTime = Date.now();
+      await Promise.all(targets.map(o => _atmWriteOrderFieldsById(o.id, { status: 'delivered', deliveredAt: now }, 'batchMarkDelivered').catch(() => 'error')));
+      _lastSaveTime = Date.now();
       return true;
     } catch(e) {
       console.error('[batchMarkDelivered] atomic save failed:', e);
@@ -17742,17 +17866,24 @@ async function _atmMergeOrdersInGroup(customerId, deliveryDate) {
       const claimed = [];
       _lastSaveTime = Date.now();
       for (const src of sources) {
-        const path = 'orders/' + m2[src.id].idx + '/mergedIntoId';
+        const sIdx = m2[src.id].idx;
         let committed = false;
         try {
-          const r = await DB_REF.child(path).transaction(function(cur) { return cur ? undefined : target.id; });
-          committed = !!(r && r.committed);
+          // (#428) 그 칸이 이 원본 주문인지 확인하며 잡기
+          const r = await DB_REF.child('orders/' + sIdx).transaction(function(cur) {
+            if (cur === null) return cur;
+            if (!cur || cur.id !== src.id || cur.mergedIntoId) return;
+            cur.mergedIntoId = target.id;
+            return cur;
+          }, null, false);
+          const sv = r && r.snapshot && r.snapshot.val();
+          committed = !!(r && r.committed && sv && sv.id === src.id && sv.mergedIntoId === target.id);
         } catch (eT) { console.warn('병합 잡기 실패:', eT); }
         if (!committed) {
-          for (const cp of claimed) { try { await DB_REF.child(cp).set(null); } catch(_){} }
+          for (const cp of claimed) { try { await _atmWriteOrderFieldsById(cp, { mergedIntoId: null }, 'merge-rollback'); } catch(_){} }
           return _atmMergeRefreshAndStop(group, (src.orderNo || src.id) + ' · 다른 화면에서 방금 병합함');
         }
-        claimed.push(path);
+        claimed.push(src.id);
       }
     }
   }
@@ -18106,10 +18237,9 @@ window.confirmIssueCreditNote = async function() {
   try { saveLocalDB(); } catch(e){}
   try {
     if (typeof DB_REF !== 'undefined' && DB_REF) {
-      const idx = DB.creditNotes.length - 1;
-      DB_REF.child('creditNotes/' + idx).set(cn);
-      const orderIdx = DB.orders.findIndex(function(x){ return x.id === order.id; });
-      if (orderIdx >= 0) DB_REF.child('orders/' + orderIdx + '/credits').set(order.credits);
+      // (#428) 크레딧 노트는 빈 칸에만 붙이고 · 주문 credits 는 id 확인하며 저장 (예전: 이 기기 칸 번호로 바로 씀)
+      _atmAppendToList('creditNotes', cn).then(function(r) { if (!r || !r.ok) { try { auditLogAdd('❌ 크레딧 노트 서버 저장 실패: CN' + cn.creditNo); } catch(_){} } }).catch(function(e) { console.warn('creditNote append failed:', e); });
+      _atmWriteOrderFieldsById(order.id, { credits: JSON.parse(JSON.stringify(order.credits)) }, 'creditNote/credits').catch(function(e) { console.warn('order credits save failed:', e); });
     }
   } catch(e) { console.warn('creditNote Firebase save failed:', e); }
 
@@ -21162,7 +21292,7 @@ function _wmLineBoxFor(it, rp) {
   if (_atmKgStock(it)) kg = _atmStockKg(it);   // (#423) ea · 돈까스 팩도 계근 kg
   else if (it.unit === '팩') pack = +(it.quantity) || 0;
   else box = +(it.quantity) || 0;
-  return box + inventoryPackToBox(pack, rp.cut) + inventoryBoxConvert(kg, rp.cut, rp.id);
+  return _atmBoxOutUnits(box, rp) + inventoryPackToBox(pack, rp.cut) + inventoryBoxConvert(kg, rp.cut, rp.id);
 }
 // 작업육 라인 → 원료 결정. pending = { pid: 이번 처리에서 이미 배정한 박스 } (같은 주문 안 여러 줄 대비)
 //   반환: { pid, rank, short } · { none:true } · { fail:true }
@@ -21206,6 +21336,19 @@ function learnWorkedMeatMapping(workedPid, rawPid) {
 // - 가공육: 단위 자체가 팩 → 1팩 = 1팩 (그대로)
 // - 그 외(소·와규·돼지·오리·양): 2팩 = 1박스 (floor)
 const INVENTORY_PACKS_PER_BOX = 2;
+// ⭐ (2026-12-17 #428) 가공육 박스 줄 → 팩 환산 (배송 재고 차감 마지막 안전장치)
+//   사무실은 가공육을 팩으로 입력 · 실수로 "박스" 줄이 들어가면 박스 × (1박스=팩 수) 만큼 팩 재고에서 뺌
+//   값: inventory/packsPerBox/<품목id> (품목 수정 창에서 입력) · 비어 있으면 예전처럼 박스 숫자 그대로 (훈제오리)
+//   인보이스·금액은 그대로 · 재고 계산만
+function _atmPacksPerBox(pid) {
+  try { const v = +(((DB.inventory || {}).packsPerBox || {})[pid]); return (isFinite(v) && v > 0) ? v : 0; } catch (_) { return 0; }
+}
+function _atmBoxOutUnits(boxQty, p) {
+  const q = +boxQty || 0;
+  if (!q || !p || inventoryUnitLabel(p.cut) !== '팩') return q;
+  const n = _atmPacksPerBox(p.id);
+  return n > 0 ? q * n : q;
+}
 function inventoryPackToBox(packTotal, cut) {
   if (!packTotal || packTotal <= 0) return 0;
   if (inventoryUnitLabel(cut) === '팩') return packTotal; // 가공육: 1:1
@@ -23371,7 +23514,7 @@ function inventoryRenderOutgoing() {
     const o = out[pid];
     const kgBoxConvert = inventoryBoxConvert(o.kgQty, p.cut, p.id);
     const packBoxConvert = inventoryPackToBox(o.packQty, p.cut);
-    const totalDeduct = o.boxQty + packBoxConvert + kgBoxConvert;
+    const totalDeduct = _atmBoxOutUnits(o.boxQty, p) + packBoxConvert + kgBoxConvert;   // (#428) 가공육 박스 → 팩
     byCat[p.cut].push({ p, ...o, kgBoxConvert, packBoxConvert, totalDeduct });
   });
   // ⭐ (2026-10-01 밤작업#375) 카테고리 안 품목 가나다 정렬
@@ -23681,7 +23824,8 @@ window.inventoryAutoApplyOneOrder = function(orderId) {
       const p = DB.products.find(x => x.id === pid);
       if (!p) return;
       const e = inventoryEnsureProduct(pid);
-      const boxOut = byProductBox[pid] || 0;
+      const boxOut = _atmBoxOutUnits(byProductBox[pid] || 0, p);   // (#428) 가공육 박스 줄 → 팩
+      if (boxOut !== (byProductBox[pid] || 0)) { try { auditLogAdd('📦 가공육 박스 줄 팩 환산: ' + (o.orderNo || orderId) + ' · ' + p.name + ' ' + byProductBox[pid] + '박스 × ' + _atmPacksPerBox(pid) + ' = ' + boxOut + '팩 차감'); } catch(_){} }
       const packOut = byProductPack[pid] || 0;
       const kgOut = byProductKg[pid] || 0;
       const packBox = inventoryPackToBox(packOut, p.cut);
@@ -23834,7 +23978,7 @@ window.inventoryApplyAllToday = function() {
     const p = DB.products.find(x => x.id === pid);
     if (!p) return;
     const e = inventoryEnsureProduct(pid);
-    const boxOut = byProductBox[pid] || 0;
+    const boxOut = _atmBoxOutUnits(byProductBox[pid] || 0, p);   // (#428) 가공육 박스 줄 → 팩
     const packOut = byProductPack[pid] || 0;
     const kgOut = byProductKg[pid] || 0;
     const packBox = inventoryPackToBox(packOut, p.cut);
