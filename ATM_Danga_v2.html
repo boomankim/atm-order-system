@@ -333,7 +333,7 @@ input.meta{padding:11px;border:none;background:var(--bg);border-radius:12px;}
 <script>
 /* ============================ 설정/상수 ============================ */
 // 앱 버전 — 수정해서 배포할 때마다 여기 한 곳만 올리면 화면 상단에 표시됨
-const APP_VER = 'v2.8 (2026-12-15)';
+const APP_VER = 'v2.9 (2026-12-21)';
 document.addEventListener('DOMContentLoaded', ()=>{ const el=document.getElementById('appVer'); if(el) el.textContent=APP_VER; });
 const firebaseConfig = {
   apiKey:            "AIzaSyCsrsbrCeWyc9AU5en8vP9NkSwYN3xwNAA",
@@ -1131,10 +1131,11 @@ function rebuildSupplierSelect(selectedKey){
 }
 function startReview(parsed){
   CURRENT = parsed;
-  // 매칭 시도
-  CURRENT.lines.forEach(l=>applyMatch(l));
-  // 헤더
+  // 헤더(매입처 선택창)를 먼저 이 인보이스 기준으로 갱신한 뒤 매칭 시도
+  // ※ 순서 중요: 예전엔 매칭을 먼저 돌려서, 직전 인보이스의 매입처가 선택창에
+  //    남은 채로 매칭돼 연속 처리 시 자동 매칭이 통째로 빗나갔음 (v2.9 수정)
   rebuildSupplierSelect(parsed.supplierKey);
+  CURRENT.lines.forEach(l=>applyMatch(l));
   $('#invDate').value = parsed.date || todayISO();
   $('#invNo').value = parsed.invoiceNo || '';
   $('#reviewCard').classList.remove('hidden');
@@ -1144,7 +1145,9 @@ function startReview(parsed){
   $('#reviewCard').scrollIntoView({behavior:'smooth'});
 }
 function applyMatch(line){
-  const sup = $('#invSupplier') && $('#invSupplier').value || (CURRENT&&CURRENT.supplierKey);
+  // 이 인보이스에 기록된 매입처를 우선 사용 — 선택창은 사용자가 바꿨을 때만 의미 있고,
+  // 바꾸면 change 핸들러가 CURRENT.supplierKey를 먼저 갱신하므로 항상 CURRENT가 정답
+  const sup = (CURRENT&&CURRENT.supplierKey) || ($('#invSupplier') && $('#invSupplier').value);
   line.productId = null; line.matchType='none'; line.suggestions=[];
   if(sup){
     const pid = lookupAlias(sup, line);
