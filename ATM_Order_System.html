@@ -1581,6 +1581,14 @@ function saveInventoryDB(opLabel, opts) {
   });
 }
 
+// ⭐ (2026-12-23 #430) 전체 저장용 사본 · 감사로그(auditLogQ)는 빼고 저장
+//   전체 저장(set)은 이 기기의 오래된 감사로그로 다른 PC 가 방금 붙인 줄을 지울 수 있음
+//   → 최상위 칸별 update 로 바꾸고 auditLogQ 는 보내지 않음 (나머지 칸은 예전과 똑같이 통째로 저장됨)
+function _atmDBForFullSave() {
+  const c = {};
+  Object.keys(DB || {}).forEach(function(k){ if (k !== 'auditLogQ' && DB[k] !== undefined) c[k] = DB[k]; });
+  return c;
+}
 function saveDB() {
   if (window._atmLight) {   // (#422) 가벼운 모드 = 데이터 일부만 있음 → 서버 전체 저장 절대 안 함
     try { console.warn('[#422] 가벼운 모드 · 전체 저장(saveDB) 막음'); } catch(_){}
@@ -1628,11 +1636,11 @@ function saveDB() {
           DB.settings.invoiceNoNext = serverCounter;
         }
       }
-      DB_REF.set(DB).catch(function(e) { console.error('Firebase save error:', e); });
+      DB_REF.update(_atmDBForFullSave()).catch(function(e) { console.error('Firebase save error:', e); });
     }).catch(function(e) {
       // 카운터 조회 실패 시 · 그냥 저장 (연결 문제)
       console.warn('invoiceNoNext preserve check failed:', e);
-      DB_REF.set(DB).catch(function(e2) { console.error('Firebase save error:', e2); });
+      DB_REF.update(_atmDBForFullSave()).catch(function(e2) { console.error('Firebase save error:', e2); });
     });
   }
 }
@@ -2065,7 +2073,7 @@ function pushEntityToFirebase(entityType, newEntity) {
   }, (error, committed) => {
     if (error || !committed) {
       console.error('Firebase push transaction error, falling back:', error);
-      if (DB_REF) DB_REF.set(DB).catch(() => {});
+      if (DB_REF) DB_REF.update(_atmDBForFullSave()).catch(() => {});
     }
   });
 }
@@ -2080,7 +2088,7 @@ function removeEntityFromFirebase(entityType, entityId) {
   }, (error, committed) => {
     if (error || !committed) {
       console.error('Firebase remove transaction error, falling back:', error);
-      if (DB_REF) DB_REF.set(DB).catch(() => {});
+      if (DB_REF) DB_REF.update(_atmDBForFullSave()).catch(() => {});
     }
   });
 }
@@ -2096,7 +2104,7 @@ function removeEntitiesFromFirebase(entityType, entityIds) {
   }, (error, committed) => {
     if (error || !committed) {
       console.error('Firebase bulk remove transaction error, falling back:', error);
-      if (DB_REF) DB_REF.set(DB).catch(() => {});
+      if (DB_REF) DB_REF.update(_atmDBForFullSave()).catch(() => {});
     }
   });
 }
@@ -2742,8 +2750,8 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 429;
-const APP_VERSION_DATE = '18/12';
+const APP_VERSION = 430;
+const APP_VERSION_DATE = '23/12';
 // ⭐ (2026-12-11 #423) 돈까스 3품목 · 거래처 주문에 ea(개수) 단위 · 계근은 kg · 금액은 계근 kg × kg 단가 · 재고는 계근 kg 만큼 돼지 등심에서
 //   ea 버튼은 관리자 → 품목 마스터의 [ea 단위 켜기] 스위치(settings/eaUnitOn)가 켜져야 보임 (예전 버전 PC 가 ea 를 박스로 보는 일 방지)
 var ATM_EA_PRODUCTS = { 'p_ms5c6w6r_s46hb': 130, 'p_mubrxj9r_fmd8i': 110, 'p_mxgn4xi9_n9brr': 100 };   // 참고 무게 g (계산엔 안 씀)
@@ -3700,7 +3708,7 @@ async function renderAuditAdmin() {
       + '</div></div>';
     return;
   }
-  const logs = Array.isArray(DB.auditLog) ? DB.auditLog.slice() : [];
+  const logs = _atmAuditAll();   // (#430) 예전 + 새 기록
   logs.sort((a, b) => (b.ts || '').localeCompare(a.ts || ''));   // 최신 위로
   // ⭐ (2026-09-07 밤작업#336) 감사로그 검색창 · 실시간 필터 · 대소문자 무시 · 부분 문자열
   const _rowsHtml = logs.map(function(e) {
@@ -4843,29 +4851,65 @@ window.verifyBossPassword = verifyBossPassword;
 //   기록 필드: ts (실행 시각), text (무엇을)
 //   저장: DB.auditLog 배열 (Firebase transaction 으로 안전 push)
 //   조회: 관리자 → [🔒 감사 로그] 탭 (보스 비번 필요)
+// ⭐ (2026-12-23 #430) 감사로그 가볍게 · 한 줄씩 붙이기
+//   예전: 한 줄 추가할 때마다 auditLog 배열 전체(최근 1,500줄 · 약 370KB)를 transaction 으로 주고받음
+//         → 바쁠 때 여러 PC 가 부딪혀 기록이 빠질 수 있음 · 데이터 사용량 큼
+//   지금: 새 기록은 auditLogQ/<자동키> 에 한 줄만 push · 예전 auditLog 배열은 그대로 보관(더 이상 안 씀)
+//         화면은 _atmAuditAll() 로 예전 + 새 기록을 합쳐 보여 줌
+//         오래된 새 기록은 하루 한 번 정리(1,600줄 넘으면 기록 시각 기준 최근 1,500줄만 남김 · 지울 키만 null)
+const _ATM_AUDIT_KEEP = 1500, _ATM_AUDIT_TRIM_AT = 1600;
+function _atmAuditAll(noSort) {
+  // noSort: 화면을 그릴 때마다 부르는 곳(결번 원인 표시)용 · 정렬 없이 예전 배열 + 새 기록(키 순서 = 시간 순서)만 이어 붙임
+  const a = Array.isArray(DB.auditLog) ? DB.auditLog : [];
+  const qo = (DB.auditLogQ && typeof DB.auditLogQ === 'object') ? DB.auditLogQ : null;
+  if (!qo) return noSort ? a : a.filter(Boolean);
+  const q = []; for (const k in qo) { if (qo[k]) q.push(qo[k]); }
+  const all = a.concat(q);
+  if (noSort) return all;
+  const out = all.filter(Boolean);
+  out.sort(function(x, y){ const p = String(x.ts || ''), r = String(y.ts || ''); return p < r ? -1 : p > r ? 1 : 0; });   // 오래된 것 → 최신
+  return out;
+}
+window._atmAuditAll = _atmAuditAll;
+function _atmAuditTrimDaily() {
+  try {
+    if (window._atmLight || CUSTOMER_MODE || !DB_REF) return;
+    if (window._atmTabLock && window._atmTabLock.isSecondary) return;
+    const today = new Date().toISOString().slice(0, 10);
+    let last = null; try { last = localStorage.getItem('atm_audit_trim_day'); } catch(_){}
+    if (last === today) return;
+    try { localStorage.setItem('atm_audit_trim_day', today); } catch(_){}
+    const q = DB.auditLogQ || {};
+    const keys = Object.keys(q).filter(function(k){ return !!q[k]; });
+    if (keys.length <= _ATM_AUDIT_TRIM_AT) return;
+    keys.sort(function(x, y){ const a = String((q[x] && q[x].ts) || ''), b = String((q[y] && q[y].ts) || ''); return a === b ? (x < y ? -1 : x > y ? 1 : 0) : (a < b ? -1 : 1); });   // 기록 시각 순 (오래된 것 먼저)
+    const drop = keys.slice(0, keys.length - _ATM_AUDIT_KEEP);
+    const up = {};
+    drop.forEach(function(k){ up['auditLogQ/' + k] = null; delete q[k]; });
+    _lastSaveTime = Date.now();
+    DB_REF.update(up).catch(function(e){ console.warn('[#430] 감사로그 정리 실패:', e); });
+    console.log('[#430] 감사로그 정리: ' + drop.length + '줄 (남김 ' + _ATM_AUDIT_KEEP + ')');
+  } catch(e) { console.warn('[#430] 감사로그 정리 예외:', e); }
+}
 async function auditLogAdd(text) {
-  if (!DB.auditLog) DB.auditLog = [];
   // ⭐ (#409) 모든 기록 끝에 "· 로그인 · 기기이름(DEV-xxxx)" (이미 DEV- 가 들어 있는 기록은 그대로)
   let _t = String(text || '');
   try { if (_t.indexOf('DEV-') < 0) _t += ' · ' + (CUSTOMER_MODE ? '거래처 휴대폰' : _whoTag()) + ' · ' + _deviceLabel(); } catch(_){}
   const entry = { ts: new Date().toISOString(), text: _t.slice(0, 500) };
-  DB.auditLog.push(entry);
-  try { saveLocalDB(); } catch(_){}
-  // Firebase transaction 으로 안전 append (다른 액션과 동시 발생 방어)
   try {
     if (typeof DB_REF !== 'undefined' && DB_REF) {
+      const r = DB_REF.child('auditLogQ').push();   // 키는 기기에서 바로 정해짐 (시간 순서)
+      if (!DB.auditLogQ || typeof DB.auditLogQ !== 'object') DB.auditLogQ = {};
+      DB.auditLogQ[r.key] = entry;
       _lastSaveTime = Date.now();
-      DB_REF.child('auditLog').transaction(function(currentList) {
-        if (!Array.isArray(currentList)) currentList = [];
-        currentList.push(entry);
-        // ⭐ (2026-11-27 밤작업#401) 상한 5000 → 1500 · 기록 1건마다 목록 전체를 주고받아서 (600KB → 약 180KB)
-        if (currentList.length > 1500) currentList = currentList.slice(-1500);
-        return currentList;
-      }, function(error) {
-        if (error) console.warn('감사 로그 저장 실패:', error);
-      });
+      r.set(entry).catch(function(error){ console.warn('감사 로그 저장 실패:', error); });
+    } else {
+      if (!DB.auditLogQ || typeof DB.auditLogQ !== 'object') DB.auditLogQ = {};
+      DB.auditLogQ['local_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6)] = entry;
     }
   } catch(e) { console.warn('감사 로그 예외:', e); }
+  try { saveLocalDB(); } catch(_){}
+  try { _atmAuditTrimDaily(); } catch(_){}
 }
 window.auditLogAdd = auditLogAdd;
 
@@ -11531,7 +11575,7 @@ function viewOffice() {
         //   각 유실 번호별 최신 원인 엔트리를 찾아 색상 뱃지로 표시
         const _causeMap = {};
         try {
-          const _logs = Array.isArray(DB.auditLog) ? DB.auditLog : [];
+          const _logs = _atmAuditAll(true);   // (#430) 정렬 없이 (가볍게)
           for (let i = _logs.length - 1; i >= 0; i--) {
             const _e = _logs[i];
             if (!_e || !_e.text) continue;
