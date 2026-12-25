@@ -59,6 +59,7 @@
 <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-database-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-app-check-compat.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 <style>
@@ -649,10 +650,49 @@ const IS_PROD_ENV =
 const FIREBASE_READY = IS_PROD_ENV
                     && firebaseConfig.apiKey !== 'PASTE_API_KEY_HERE'
                     && typeof firebase !== 'undefined';
+
+// ⭐ (2026-12-26) 보안 2단계 · App Check — "진짜 우리 앱 화면(boomankim.github.io)인지" 확인 도장
+//   지금은 모니터링 단계: 확인이 실패해도 앱은 지금처럼 동작 (서버가 아직 막지 않음)
+//   출석부(atm_auth_check)에 ac 상태를 남겨 어느 기기가 새 버전인지 확인
+const ATM_APPCHECK_SITE_KEY = '6LcLjVAuAAAAAOEZ44EXVA_gDbUk6pLU5xezJFvF';
+window._atmAppCheck = { state: 'off', err: null, ms: null };
+// reCAPTCHA 배지(오른쪽 아래 로고)는 버튼을 가리지 않게 숨기고, 대신 화면 맨 아래에 작은 안내 문구 (Google 규정)
+function _atmRecaptchaNote() {
+  try {
+    const st = document.createElement('style');
+    st.textContent = '.grecaptcha-badge{visibility:hidden !important;} #atmRcNote{margin:18px auto 10px; padding:0 12px; text-align:center; font-size:10px; line-height:1.5; color:#9a9a9a; opacity:.85;} #atmRcNote a{color:inherit; text-decoration:underline;}';
+    (document.head || document.documentElement).appendChild(st);
+    const add = function() {
+      if (document.getElementById('atmRcNote') || !document.body) return;
+      const d = document.createElement('div');
+      d.id = 'atmRcNote';
+      d.innerHTML = 'This site is protected by reCAPTCHA and the Google <a href="https://policies.google.com/privacy" target="_blank" rel="noopener">Privacy Policy</a> and <a href="https://policies.google.com/terms" target="_blank" rel="noopener">Terms of Service</a> apply.';
+      document.body.appendChild(d);
+    };
+    if (document.body) add(); else document.addEventListener('DOMContentLoaded', add);
+  } catch(_){}
+}
+function _atmAppCheckStart() {
+  try {
+    if (typeof firebase === 'undefined' || typeof firebase.appCheck !== 'function' || !firebase.apps || !firebase.apps.length) { window._atmAppCheck.state = 'no-sdk'; return; }
+    if (!ATM_APPCHECK_SITE_KEY || ATM_APPCHECK_SITE_KEY.indexOf('__') === 0) { window._atmAppCheck.state = 'no-key'; return; }
+    const t0 = Date.now();
+    _atmRecaptchaNote();
+    firebase.appCheck().activate(new firebase.appCheck.ReCaptchaEnterpriseProvider(ATM_APPCHECK_SITE_KEY), true);
+    window._atmAppCheck.state = 'wait';
+    const fin = function(st, e) {
+      window._atmAppCheck.state = st; window._atmAppCheck.ms = Date.now() - t0;
+      if (e) window._atmAppCheck.err = String((e && (e.code || e.message)) || e).slice(0, 160);
+      try { if (window._atmAuth && /^ok/.test(window._atmAuth.state)) _atmAuthCheckIn(); } catch(_){}
+    };
+    firebase.appCheck().getToken(false).then(function(r){ fin(r && r.token ? 'ok' : 'empty'); }).catch(function(e){ fin('fail', e); });
+  } catch (e) { window._atmAppCheck.state = 'fail'; window._atmAppCheck.err = String((e && e.message) || e).slice(0, 160); }
+}
 let DB_REF = null;
 if (FIREBASE_READY) {
   try {
     firebase.initializeApp(firebaseConfig);
+    _atmAppCheckStart();   // (2026-12-26) 서버 연결 전에 확인 도장
     DB_REF = firebase.database().ref('atm_db');
   } catch(e) { console.error('Firebase init failed:', e); }
 }
@@ -694,6 +734,7 @@ function _atmAuthCheckIn() {
   try { tag = _deviceTag() || 'unknown'; } catch(_){}
   try { name = _deviceName() || null; } catch(_){}
   const rec = { app: 'order', v: APP_VERSION, auth: String(a.state || ''), ms: (a.ms == null ? null : a.ms), err: a.err || null, uid: a.uid || null,
+    ac: String((window._atmAppCheck && window._atmAppCheck.state) || ''), acErr: (window._atmAppCheck && window._atmAppCheck.err) || null, acMs: (window._atmAppCheck && window._atmAppCheck.ms != null) ? window._atmAppCheck.ms : null,
     mode: cm ? 'customer' : 'staff', cust: cm, name: name,
     ua: String((navigator && navigator.userAgent) || '').slice(0, 120), at: new Date().toISOString() };
   firebase.database().ref('atm_auth_check/order/' + String(tag).replace(/[.#$\[\]\/]/g, '_')).set(rec).catch(function(){});
@@ -2750,8 +2791,8 @@ function updateNav() {
 }
 
 // ⭐ (2026-10-16 #392) 앱 버전 표시 · 배포할 때 sw.js CACHE 번호와 같이 올림
-const APP_VERSION = 430;
-const APP_VERSION_DATE = '23/12';
+const APP_VERSION = 431;
+const APP_VERSION_DATE = '26/12';
 // ⭐ (2026-12-11 #423) 돈까스 3품목 · 거래처 주문에 ea(개수) 단위 · 계근은 kg · 금액은 계근 kg × kg 단가 · 재고는 계근 kg 만큼 돼지 등심에서
 //   ea 버튼은 관리자 → 품목 마스터의 [ea 단위 켜기] 스위치(settings/eaUnitOn)가 켜져야 보임 (예전 버전 PC 가 ea 를 박스로 보는 일 방지)
 var ATM_EA_PRODUCTS = { 'p_ms5c6w6r_s46hb': 130, 'p_mubrxj9r_fmd8i': 110, 'p_mxgn4xi9_n9brr': 100 };   // 참고 무게 g (계산엔 안 씀)

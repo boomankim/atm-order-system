@@ -10,6 +10,7 @@
 <script src="https://www.gstatic.com/firebasejs/9.6.10/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.6.10/firebase-database-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.6.10/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.6.10/firebase-app-check-compat.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 
@@ -584,11 +585,51 @@ const IS_PROD_ENV = _host.endsWith('github.io') || _host === 'localhost' || _hos
 const FIREBASE_READY = IS_PROD_ENV && typeof firebase !== 'undefined';
 
 let DB_REF = null;
+
+// ⭐ (2026-12-26) 보안 2단계 · App Check — "진짜 우리 앱 화면(boomankim.github.io)인지" 확인 도장
+//   지금은 모니터링 단계: 확인이 실패해도 앱은 지금처럼 동작 (서버가 아직 막지 않음)
+//   출석부(atm_auth_check)에 ac 상태를 남겨 어느 기기가 새 버전인지 확인
+const ATM_APPCHECK_SITE_KEY = '6LcLjVAuAAAAAOEZ44EXVA_gDbUk6pLU5xezJFvF';
+window._atmAppCheck = { state: 'off', err: null, ms: null };
+// reCAPTCHA 배지(오른쪽 아래 로고)는 버튼을 가리지 않게 숨기고, 대신 화면 맨 아래에 작은 안내 문구 (Google 규정)
+function _atmRecaptchaNote() {
+  try {
+    const st = document.createElement('style');
+    st.textContent = '.grecaptcha-badge{visibility:hidden !important;} #atmRcNote{margin:18px auto 10px; padding:0 12px; text-align:center; font-size:10px; line-height:1.5; color:#9a9a9a; opacity:.85;} #atmRcNote a{color:inherit; text-decoration:underline;}';
+    (document.head || document.documentElement).appendChild(st);
+    const add = function() {
+      if (document.getElementById('atmRcNote') || !document.body) return;
+      const d = document.createElement('div');
+      d.id = 'atmRcNote';
+      d.innerHTML = 'This site is protected by reCAPTCHA and the Google <a href="https://policies.google.com/privacy" target="_blank" rel="noopener">Privacy Policy</a> and <a href="https://policies.google.com/terms" target="_blank" rel="noopener">Terms of Service</a> apply.';
+      document.body.appendChild(d);
+    };
+    if (document.body) add(); else document.addEventListener('DOMContentLoaded', add);
+  } catch(_){}
+}
+function _atmAppCheckStart() {
+  try {
+    if (typeof firebase === 'undefined' || typeof firebase.appCheck !== 'function' || !firebase.apps || !firebase.apps.length) { window._atmAppCheck.state = 'no-sdk'; return; }
+    if (!ATM_APPCHECK_SITE_KEY || ATM_APPCHECK_SITE_KEY.indexOf('__') === 0) { window._atmAppCheck.state = 'no-key'; return; }
+    const t0 = Date.now();
+    _atmRecaptchaNote();
+    firebase.appCheck().activate(new firebase.appCheck.ReCaptchaEnterpriseProvider(ATM_APPCHECK_SITE_KEY), true);
+    window._atmAppCheck.state = 'wait';
+    const fin = function(st, e) {
+      window._atmAppCheck.state = st; window._atmAppCheck.ms = Date.now() - t0;
+      if (e) window._atmAppCheck.err = String((e && (e.code || e.message)) || e).slice(0, 160);
+      try { if (window._atmAuth && /^ok/.test(window._atmAuth.state)) _atmAuthCheckIn('journal', JOURNAL_VER); } catch(_){}
+    };
+    firebase.appCheck().getToken(false).then(function(r){ fin(r && r.token ? 'ok' : 'empty'); }).catch(function(e){ fin('fail', e); });
+  } catch (e) { window._atmAppCheck.state = 'fail'; window._atmAppCheck.err = String((e && e.message) || e).slice(0, 160); }
+}
+const JOURNAL_VER = '2026-12-26';
 let _fbConnected = false;
 let _lastSaveTime = 0;   // self-echo suppression window
 if (FIREBASE_READY) {
   try {
     firebase.initializeApp(firebaseConfig);
+    _atmAppCheckStart();   // (2026-12-26) 서버 연결 전에 확인 도장
     DB_REF = firebase.database().ref('atm_purchase_journal');
     firebase.database().ref('.info/connected').on('value', function(snap){
       _fbConnected = !!snap.val();
@@ -624,6 +665,7 @@ function _atmAuthCheckIn(app, ver) {
     try { tag = localStorage.getItem('atm_device_tag'); name = localStorage.getItem('atm_device_name'); } catch(_){}
     if (!tag) { try { tag = localStorage.getItem('atm_auth_dev'); if (!tag) { tag = 'DEV-' + Math.random().toString(36).slice(2, 7).toUpperCase(); localStorage.setItem('atm_auth_dev', tag); } } catch(_) { tag = 'unknown'; } }
     const rec = { app: app, v: String(ver), auth: String(a.state || ''), ms: (a.ms == null ? null : a.ms), err: a.err || null, uid: a.uid || null,
+      ac: String((window._atmAppCheck && window._atmAppCheck.state) || ''), acErr: (window._atmAppCheck && window._atmAppCheck.err) || null, acMs: (window._atmAppCheck && window._atmAppCheck.ms != null) ? window._atmAppCheck.ms : null,
       name: name || null, ua: String((navigator && navigator.userAgent) || '').slice(0, 120), at: new Date().toISOString() };
     firebase.database().ref('atm_auth_check/' + app + '/' + String(tag).replace(/[.#$\[\]\/]/g, '_')).set(rec).catch(function(){});
   } catch(_){}
@@ -2701,7 +2743,7 @@ async function init(){
 
   // Firebase 실시간 구독
   if (DB_REF) {
-    window._atmAuthReady.then(function(){ subscribeFirebase(); setTimeout(function(){ _atmAuthCheckIn('journal', '2026-12-15'); }, 3000); });   // (2026-12-15) 출입증 받은 뒤
+    window._atmAuthReady.then(function(){ subscribeFirebase(); setTimeout(function(){ _atmAuthCheckIn('journal', JOURNAL_VER); }, 3000); });   // (2026-12-15) 출입증 받은 뒤
   }
 
   _folderHandle = null;
